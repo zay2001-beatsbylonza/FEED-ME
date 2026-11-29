@@ -33,11 +33,9 @@ FEED ME reads **WAV** files from two folders on the internal drive (**MPC User**
 Up to 30 seconds of each file is used.
 
 ## Download
-Get the zip for your MPC from the [Releases](../../releases) page:
-- **`-mpc-armv7.zip`**: Gen 1 (MPC One, One+, Live, Live II, X, Key 61, Key 37, Force)
-- **`-mpc-aarch64.zip`**: Gen 2 (MPC Live III, MPC XL)
+Get **`FEED-ME-<version>-mpc-sdk.zip`** from the [Releases](../../releases) page. It's **one file for every MPC**, Gen 1 and Gen 2: the **BeatsbyLonza - VST - FEED ME** folder inside holds both builds, and the MPC picks the right one.
 
-Inside is the **BeatsbyLonza - VST - FEED ME** folder, plus `INSTALL.md`. Or install it with the **Open MPC Plugin Manager** once FEED ME is in the catalog.
+(The `-mpc-armv7` / `-mpc-aarch64` zips on the same page are the per-CPU packages the Open MPC Plugin Manager uses; you don't need them.) Or install it with the **Open MPC Plugin Manager** once FEED ME is in the catalog.
 
 ## Build it yourself (optional)
 1. Get Akai's free SDK: `git clone https://github.com/inmusic-software/mpc-plugin-builder-sdk`
