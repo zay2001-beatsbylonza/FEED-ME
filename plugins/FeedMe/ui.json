@@ -1,0 +1,342 @@
+{
+  "kit": {
+    "theme": "lime",
+    "accent": "ff3ddc84"
+  },
+  "pages": [
+    {
+      "name": "FEED",
+      "controls": [
+        "empty",
+        "empty",
+        "empty",
+        "empty",
+        "empty",
+        "empty",
+        "empty",
+        "empty",
+        {
+          "param": "Sample",
+          "widget": "slider"
+        },
+        "empty",
+        {
+          "param": "Feed Me",
+          "widget": "switch"
+        },
+        {
+          "param": "Mutate",
+          "widget": "switch"
+        },
+        {
+          "param": "Mode",
+          "widget": "switch"
+        },
+        {
+          "param": "Mangle",
+          "widget": "switch"
+        },
+        {
+          "param": "Save Chops",
+          "widget": "switch"
+        },
+        {
+          "param": "Empty",
+          "widget": "switch"
+        }
+      ]
+    },
+    {
+      "name": "PADS",
+      "controls": [
+        {
+          "param": "Pad 13",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 14",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 15",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 16",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 9",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 10",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 11",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 12",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 5",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 6",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 7",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 8",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 1",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 2",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 3",
+          "widget": "switch"
+        },
+        {
+          "param": "Pad 4",
+          "widget": "switch"
+        }
+      ]
+    },
+    {
+      "name": "OSC",
+      "controls": [
+        {
+          "param": "Osc1 Wave",
+          "widget": "knob",
+          "overlay": "menu"
+        },
+        {
+          "param": "Osc2 Wave",
+          "widget": "knob",
+          "overlay": "menu"
+        },
+        {
+          "param": "Osc3 Wave",
+          "widget": "knob",
+          "overlay": "menu"
+        },
+        {
+          "param": "Master",
+          "widget": "fader"
+        },
+        {
+          "param": "Osc1 Oct",
+          "widget": "knob",
+          "polarity": "bipolar"
+        },
+        {
+          "param": "Osc2 Oct",
+          "widget": "knob",
+          "polarity": "bipolar"
+        },
+        {
+          "param": "Osc3 Oct",
+          "widget": "knob",
+          "polarity": "bipolar"
+        },
+        {
+          "param": "Loop Vol",
+          "widget": "fader"
+        },
+        {
+          "param": "Osc1 Detune",
+          "widget": "knob",
+          "polarity": "bipolar"
+        },
+        {
+          "param": "Osc2 Detune",
+          "widget": "knob",
+          "polarity": "bipolar"
+        },
+        {
+          "param": "Osc3 Detune",
+          "widget": "knob",
+          "polarity": "bipolar"
+        },
+        {
+          "param": "Preview",
+          "widget": "switch"
+        },
+        {
+          "param": "Osc1 Level",
+          "widget": "fader"
+        },
+        {
+          "param": "Osc2 Level",
+          "widget": "fader"
+        },
+        {
+          "param": "Osc3 Level",
+          "widget": "fader"
+        },
+        {
+          "param": "Preview BPM",
+          "widget": "knob"
+        }
+      ]
+    },
+    {
+      "name": "SOUNDS",
+      "controls": [
+        {
+          "param": "One-Shot",
+          "widget": "slider"
+        },
+        "empty",
+        {
+          "param": "Load Osc 1",
+          "widget": "switch"
+        },
+        {
+          "param": "Load Osc 2",
+          "widget": "switch"
+        },
+        {
+          "param": "Root",
+          "widget": "knob"
+        },
+        {
+          "param": "Loop",
+          "widget": "switch"
+        },
+        {
+          "param": "Load Osc 3",
+          "widget": "switch"
+        },
+        "empty",
+        "empty",
+        "empty",
+        "empty",
+        "empty",
+        "empty",
+        "empty",
+        "empty",
+        "empty"
+      ]
+    },
+    {
+      "name": "WARP",
+      "controls": [
+        {
+          "param": "Amount",
+          "widget": "knob"
+        },
+        {
+          "param": "Pitch",
+          "widget": "knob"
+        },
+        {
+          "param": "Drive",
+          "widget": "knob"
+        },
+        {
+          "param": "Bars",
+          "widget": "switch"
+        },
+        {
+          "param": "Chop",
+          "widget": "knob",
+          "overlay": "menu"
+        },
+        {
+          "param": "Ring",
+          "widget": "knob"
+        },
+        {
+          "param": "Loop Trigger",
+          "widget": "switch"
+        },
+        "empty",
+        {
+          "param": "Reverse",
+          "widget": "knob"
+        },
+        {
+          "param": "Ring Hz",
+          "widget": "knob"
+        },
+        {
+          "param": "MPC Mode",
+          "widget": "switch"
+        },
+        "empty",
+        {
+          "param": "Stutter",
+          "widget": "knob"
+        },
+        {
+          "param": "Crush",
+          "widget": "knob"
+        },
+        {
+          "param": "Note Map",
+          "widget": "switch"
+        },
+        "empty"
+      ]
+    },
+    {
+      "name": "AMP",
+      "controls": [
+        {
+          "param": "Cutoff",
+          "widget": "knob"
+        },
+        {
+          "param": "Attack",
+          "widget": "fader"
+        },
+        "empty",
+        "empty",
+        {
+          "param": "Reso",
+          "widget": "knob"
+        },
+        {
+          "param": "Decay",
+          "widget": "fader"
+        },
+        "empty",
+        "empty",
+        "empty",
+        {
+          "param": "Sustain",
+          "widget": "fader"
+        },
+        "empty",
+        "empty",
+        "empty",
+        {
+          "param": "Release",
+          "widget": "fader"
+        },
+        "empty",
+        "empty"
+      ]
+    }
+  ],
+  "style": {
+    "background": "ff04140c",
+    "accent": "ff3ddc84",
+    "text": "ffe9f7ec",
+    "muted": "ff9fcfae"
+  }
+}

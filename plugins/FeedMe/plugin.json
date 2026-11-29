@@ -1,0 +1,16 @@
+{
+  "name": "FEED ME",
+  "manufacturer": "BeatsbyLonza",
+  "version": "1.1.0",
+  "format": "vst2",
+  "kind": "instrument",
+  "uid": "FdMz",
+  "numInputs": 0,
+  "numOutputs": 2,
+  "category": "Synth",
+  "file32": "VST/feed-me-arm32.so",
+  "file64": "VST/feed-me-arm64.so",
+  "description": "FEED ME: a 7-voice, 3-oscillator warp synth. Feed it samples and it mangles them into a loop locked to the MPC's tempo, or into 16 chops on the pads (Mangle mode, with Save Chops for drum programs). Load your own one-shots into any oscillator to play them across the keys like a keygroup.",
+  "author": "BeatsbyLonza",
+  "license": "MIT"
+}

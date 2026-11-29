@@ -1,0 +1,1136 @@
+// FeedMe.cpp - FEED ME for MPC standalone: a 7-voice, 3-oscillator warp synth.
+//
+// SPDX-License-Identifier: MIT    (c) BeatsbyLonza
+//
+// Signal flow:
+//   fed samples (up to 5 WAVs) --> warp engine (worker thread) --> warped loop, exactly 1/2/4 bars
+//   warped loop  --> played at the MPC's song position (stays in sync)            --> Loop Vol --+
+//   MIDI notes   --> 7 voices x 3 oscillators (saw/square/tri/sine/warp sample)
+//                     --> SVF low-pass --> ADSR                                    -------------+--> Master
+//   MPC Mode     --> pads 1-5 play the fed samples, pads 6-16 play warped slices   -------------+
+//   Mangle mode  --> the warped sample cut into 16 chops on the pads; other keys play the last
+//                    chop melodically; SAVE CHOPS writes them as WAVs for a drum program -------+
+//   One-Shot     --> any oscillator can play a loaded WAV across the keys (a mini keygroup, Root knob)
+//   Loop Trigger: Key = the loop only sounds while a key/pad is held; Auto = follows the sequencer; Off = never
+//   each feed    --> the robot-elf "yum" (Content/yum.wav, pitched up, ring-modded) -----------+
+//
+// Feeding on the MPC: put WAV files in "Feed Me" on the internal drive (MPC User), or send them
+// with GPP Link (they land in "From Computer"). Pick one with the Sample knob and press FEED ME.
+// In MPC Mode an empty feed pad (1-5) also feeds the picked sample.
+//
+// Threads: files, scanning, the warp render and the screen animation run on a worker thread.
+// The audio thread only reads finished, immutable buffers that the worker publishes through
+// atomics; old buffers are freed only after the audio thread has moved past them.
+//
+// Parameter order is FROZEN once released (saved projects store it). Append new ones at the end.
+
+#include "mpc_plugin.h"
+#include "mpc_resources.h"
+#include "dsp/svf.h"
+#include "dsp/adsr.h"
+#include "dsp/wav.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace feedme {
+
+const int kBarsOf[3] = { 1, 2, 4 };
+constexpr int kMaxFeeds = 5, kVoices = 7, kPads = 16, kSizes = 6, kPhases = 12;
+constexpr int kOrbFrames = kSizes * kPhases;
+constexpr float kTwoPi = 6.28318530718f;
+const int kClassicMap[kPads] = { 37, 36, 42, 82, 40, 38, 46, 44, 48, 47, 45, 43, 49, 55, 51, 53 };
+
+enum P
+{
+    kStatus = 0,   // readout ("Yum. Feed me more."). Param 0 is nudged by the host: harmless counter.
+    kSample,       // picker: index into the sample list
+    kFeed,         // button: FEED ME
+    kEmpty,        // button: EMPTY
+    kMutate,       // button: MUTATE
+    kOrb,          // feed circle animation frame (screen only)
+    kMaster,
+    kO1Wave, kO1Oct, kO1Det, kO1Lvl,
+    kO2Wave, kO2Oct, kO2Det, kO2Lvl,
+    kO3Wave, kO3Oct, kO3Det, kO3Lvl,
+    kWarp, kChop, kRev, kStut, kPitch, kRing, kRingHz, kCrush, kDrive, kLoopVol,
+    kCutoff, kReso, kAttack, kDecay, kSustain, kRelease,
+    kBars, kPreview, kBpm, kMpc, kNoteMap,
+    kSamplePos,    // readout: "3 / 12"
+    // ---- v1.1 ----
+    kMode,         // Synth / Mangle
+    kMangle,       // button: MANGLE (chop the sample across the 16 pads)
+    kSaveChops,    // button: SAVE CHOPS (write the 16 chops as WAVs)
+    kLoopTrig,     // Key (loop only while a key/pad is held) / Auto (old: follows the sequencer) / Off
+    kPad1,         // Pad 1..16 on the PADS page: light on hits, tap to play
+    kOneShot = kPad1 + 16,   // picker: one-shot instrument WAV
+    kLoadO1, kLoadO2, kLoadO3,   // buttons: load the picked one-shot into Osc 1 / 2 / 3
+    kOsLoop,       // One-shots loop while a key is held (for pads/strings)
+    kOsRoot,       // the note the one-shot was recorded at (plays at original pitch)
+    kOneShotPos,   // readout: "3 / 40"
+    kNumParams
+};
+
+struct Buf { std::vector<float> l, r; int n = 0; };
+struct FeedSet { const Buf* b[kMaxFeeds] {}; int count = 0; };
+
+struct WarpParams
+{
+    float amount, rev, stut, pitch, ring, ringHz, crush, drive; int chop;
+    bool operator!=(const WarpParams& o) const
+    {
+        return std::memcmp(this, &o, sizeof *this) != 0;
+    }
+};
+
+struct Rng   // small, deterministic: the same seed gives the same chop
+{
+    uint32_t s;
+    explicit Rng(uint32_t seed) : s(seed ? seed : 1u) {}
+    uint32_t next() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
+    float f() { return (float)(next() >> 8) * (1.0f / 16777216.0f); }
+    int i(int n) { return n <= 1 ? 0 : (int)(next() % (uint32_t)n); }
+};
+
+// The warp engine: chop the fed samples on a 32nd-note grid, then reverse / stutter / re-pitch,
+// ring-mod, crush and drive. Output is exactly `bars` bars at `bpm`, so it always loops on the grid.
+Buf* renderWarp(const FeedSet& fs, const WarpParams& p, double bpm, int bars, double sr, uint32_t seed)
+{
+    if (fs.count == 0 || bpm < 20.0) return nullptr;
+    Rng rnd(seed);
+    const double unit = 60.0 / bpm / 8.0;
+    const int units = bars * 32;
+    const int len = (int)std::llround(units * unit * sr);
+    Buf* out = new Buf;
+    out->n = len; out->l.assign((size_t)len, 0.0f); out->r.assign((size_t)len, 0.0f);
+    float* L = out->l.data(); float* R = out->r.data();
+
+    const float amt = p.amount * (0.65f + 0.35f * (float)fs.count / (float)kMaxFeeds);
+    auto e = [amt](float x) { return std::min(1.0f, x * (0.3f + amt)); };
+    static const int kChopUnits[4] = { 1, 2, 4, 8 };
+    const int base = kChopUnits[mpc::clamp(p.chop, 0, 3)];
+    const float rates[] = { 1.f, 0.5f, 2.f, 0.75f, 1.5f, 0.25f, 3.f };
+    const int rmax = std::max(1, (int)std::lround(1.0f + e(p.pitch) * 6.0f));
+
+    int s = 0;
+    while (s < units)
+    {
+        int span = base * (rnd.f() < 0.3f ? 2 : 1);
+        span = std::min(span, units - s);
+        const Buf& src = *fs.b[rnd.i(fs.count)];
+        const float rate = rates[rnd.i(rmax)];
+        const bool rev = rnd.f() < e(p.rev);
+        const int seg = (int)std::llround(span * unit * sr);
+        int piece = seg;
+        if (rnd.f() < e(p.stut)) piece = std::max(64, seg / (rnd.f() < 0.5f ? 2 : 4));
+        const int need = (int)std::ceil(piece * rate) + 1;
+        const int start = rnd.i(std::max(1, src.n - need));
+        const int o = (int)std::llround(s * unit * sr);
+        const int fade = std::max(1, std::min(96, piece / 4));
+        for (int i = 0; i < seg && o + i < len; ++i)
+        {
+            const int j = i % piece;
+            const float pos = rev ? (float)(piece - 1 - j) * rate : (float)j * rate;
+            const int idx = (start + (int)pos) % src.n;
+            const float en = std::min(1.0f, std::min((float)j / (float)fade, (float)(piece - j) / (float)fade));
+            L[o + i] += src.l[(size_t)idx] * en;
+            R[o + i] += src.r[(size_t)idx] * en;
+        }
+        s += span;
+    }
+
+    const float rf = 20.f + p.ringHz * p.ringHz * 1200.f, rm = e(p.ring) * 0.8f, cr = e(p.crush);
+    const float bits = std::pow(2.f, 16.f - std::round(12.f * cr));
+    const int hold = 1 + (int)std::lround(10.f * cr * cr);
+    const float dr = 1.f + p.drive * 6.f;
+    const float dph = kTwoPi * rf / (float)sr;
+    float ph = 0.f, pk = 0.f, hl = 0.f, hr = 0.f;
+    for (int i = 0; i < len; ++i)
+    {
+        const float m = std::sin(ph); ph += dph; if (ph > kTwoPi) ph -= kTwoPi;
+        if (i % hold == 0) { hl = L[i]; hr = R[i]; }
+        float l = hl * (1 - rm) + hl * m * rm, r = hr * (1 - rm) + hr * m * rm;
+        l = std::tanh(std::round(l * bits) / bits * dr);
+        r = std::tanh(std::round(r * bits) / bits * dr);
+        L[i] = l; R[i] = r;
+        pk = std::max(pk, std::max(std::fabs(l), std::fabs(r)));
+    }
+    if (pk > 0.f) { const float g = 0.9f / pk; for (int i = 0; i < len; ++i) { L[i] *= g; R[i] *= g; } }
+    return out;
+}
+
+inline float polyBlep(float t, float dt)
+{
+    if (t < dt) { t /= dt; return t + t - t * t - 1.0f; }
+    if (t > 1.0f - dt) { t = (t - 1.0f) / dt; return t * t + t + t + 1.0f; }
+    return 0.0f;
+}
+inline float softClip(float x) { x = mpc::clamp(x, -3.0f, 3.0f); return x * (27.0f + x * x) / (27.0f + 9.0f * x * x); }
+
+std::string lower(std::string s) { for (auto& c : s) c = (char)std::tolower((unsigned char)c); return s; }
+std::string baseName(const std::string& p) { auto k = p.find_last_of('/'); return k == std::string::npos ? p : p.substr(k + 1); }
+std::string stem(const std::string& p) { std::string b = baseName(p); auto k = b.find_last_of('.'); return k == std::string::npos ? b : b.substr(0, k); }
+
+const char* userDrive()   // the MPC's internal drive ("MPC User"), as GPP Link finds it
+{
+    const char* env = std::getenv("FEEDME_USER_DRIVE");
+    if (env && *env) return env;
+    static const char* candidates[] = { "/nvme", "/storage", "/sdcard" };
+    struct stat root, st;
+    if (stat("/", &root) != 0) return nullptr;
+    for (const char* c : candidates)
+        if (stat(c, &st) == 0 && S_ISDIR(st.st_mode) && st.st_dev != root.st_dev && access(c, W_OK) == 0) return c;
+    return nullptr;
+}
+
+} // namespace feedme
+
+using namespace feedme;
+
+class FeedMe : public mpc::Plugin
+{
+public:
+    static mpc::PluginInfo makeInfo()
+    {
+        mpc::PluginInfo i;
+        i.name = "FEED ME";
+        i.vendor = "BeatsbyLonza";                 // must match plugin.json "manufacturer"
+        i.uniqueId = MPC_FOURCC('F', 'd', 'M', 'z');   // must match plugin.json "uid"
+        i.version = 1100;
+        i.isInstrument = true;
+        i.numInputs = 0;
+        i.numOutputs = 2;
+        return i;
+    }
+
+    FeedMe() : mpc::Plugin(makeInfo())
+    {
+        using namespace mpc;
+        auto ro = [this](Param p) { p.automatable = false; addParam(p); };
+        ro(intParam("status", "Status", 0, 1000, 0));
+        addParam(intParam("sample", "Sample", 0, 999, 0));
+        addParam(boolParam("feed", "Feed Me", false));
+        addParam(boolParam("empty", "Empty", false));
+        addParam(boolParam("mutate", "Mutate", false));
+        ro(intParam("orb", "Orb", 0, kOrbFrames - 1, 0));
+        addParam(floatParam("master", "Master", 0.f, 1.f, 0.7f, "", 2));
+        const std::vector<std::string> waves { "Saw", "Square", "Tri", "Sine", "Warp", "One-Shot" };
+        const int defWave[3] = { 0, 1, 4 }, defOct[3] = { 0, -1, 0 }, defDet[3] = { -7, 7, 0 };
+        const float defLvl[3] = { 0.6f, 0.4f, 0.5f };
+        for (int k = 0; k < 3; ++k)
+        {
+            const std::string n = std::to_string(k + 1);
+            ids_.push_back("o" + n + "wave"); names_.push_back("Osc" + n + " Wave");
+            ids_.push_back("o" + n + "oct");  names_.push_back("Osc" + n + " Oct");
+            ids_.push_back("o" + n + "det");  names_.push_back("Osc" + n + " Detune");
+            ids_.push_back("o" + n + "lvl");  names_.push_back("Osc" + n + " Level");
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            const size_t b = (size_t)k * 4;
+            addParam(choiceParam(ids_[b].c_str(), names_[b].c_str(), waves, defWave[k]));
+            addParam(intParam(ids_[b + 1].c_str(), names_[b + 1].c_str(), -2, 2, defOct[k]));
+            addParam(intParam(ids_[b + 2].c_str(), names_[b + 2].c_str(), -50, 50, defDet[k], "c"));
+            addParam(floatParam(ids_[b + 3].c_str(), names_[b + 3].c_str(), 0.f, 1.f, defLvl[k]));
+        }
+        addParam(floatParam("warp", "Amount", 0.f, 1.f, 0.7f));
+        addParam(choiceParam("chop", "Chop", { "1/32", "1/16", "1/8", "1/4" }, 1));
+        addParam(floatParam("rev", "Reverse", 0.f, 1.f, 0.35f));
+        addParam(floatParam("stut", "Stutter", 0.f, 1.f, 0.3f));
+        addParam(floatParam("pitch", "Pitch", 0.f, 1.f, 0.5f));
+        addParam(floatParam("ring", "Ring", 0.f, 1.f, 0.5f));
+        addParam(floatParam("ringhz", "Ring Hz", 0.f, 1.f, 0.4f));
+        addParam(floatParam("crush", "Crush", 0.f, 1.f, 0.4f));
+        addParam(floatParam("drive", "Drive", 0.f, 1.f, 0.5f));
+        addParam(floatParam("loopvol", "Loop Vol", 0.f, 1.f, 0.8f));
+        addParam(logParam("cutoff", "Cutoff", 80.f, 12000.f, 6000.f, "Hz", 0));
+        addParam(floatParam("reso", "Reso", 0.f, 1.f, 0.25f));
+        addParam(logParam("att", "Attack", 1.f, 2000.f, 10.f, "ms", 0));
+        addParam(logParam("dec", "Decay", 10.f, 2000.f, 300.f, "ms", 0));
+        addParam(floatParam("sus", "Sustain", 0.f, 1.f, 0.7f));
+        addParam(logParam("rel", "Release", 10.f, 4000.f, 400.f, "ms", 0));
+        addParam(choiceParam("bars", "Bars", { "1 Bar", "2 Bars", "4 Bars" }, 1));
+        addParam(boolParam("preview", "Preview", false));
+        addParam(intParam("bpm", "Preview BPM", 50, 200, 90));
+        addParam(boolParam("mpc", "MPC Mode", false));
+        addParam(choiceParam("notemap", "Note Map", { "Chromatic", "Classic" }, 0));
+        ro(intParam("samplepos", "Sample Pos", 0, 1000, 0));
+        addParam(choiceParam("mode", "Mode", { "Synth", "Mangle" }, 0));
+        addParam(boolParam("mangle", "Mangle", false));
+        addParam(boolParam("savechops", "Save Chops", false));
+        addParam(choiceParam("looptrig", "Loop Trigger", { "Key", "Auto", "Off" }, 0));
+        for (int i = 1; i <= kPads; ++i) { padIds_.push_back("pad" + std::to_string(i)); padNames_.push_back("Pad " + std::to_string(i)); }
+        for (int i = 0; i < kPads; ++i) ro(boolParam(padIds_[(size_t)i].c_str(), padNames_[(size_t)i].c_str(), false));
+        addParam(intParam("oneshot", "One-Shot", 0, 999, 0));
+        addParam(boolParam("load1", "Load Osc 1", false));
+        addParam(boolParam("load2", "Load Osc 2", false));
+        addParam(boolParam("load3", "Load Osc 3", false));
+        addParam(boolParam("osloop", "Loop", false));
+        addParam(intParam("osroot", "Root", 24, 96, 60));
+        ro(intParam("oneshotpos", "One-Shot Pos", 0, 1000, 0));
+
+        addProgram("Feed Me", defaults());
+        auto v = defaults(); v[kWarp] = 1.0f; v[kRing] = 0.8f; v[kCrush] = 0.7f; v[kChop] = 0; addProgram("Mangled", v);
+        v = defaults(); v[kWarp] = 0.3f; v[kRing] = 0.1f; v[kCrush] = 0.1f; v[kRev] = 0.2f; v[kChop] = 2; addProgram("Gentle Chop", v);
+        v = defaults(); v[kO1Wave] = 4; v[kO2Wave] = 4; v[kO3Wave] = 4; v[kO2Oct] = 1; v[kO3Det] = 12; addProgram("All Warp Keys", v);
+        v = defaults(); v[kMpc] = 1; v[kLoopVol] = 0.0f; addProgram("Pad Feeder", v);
+        v = defaults(); v[kMode] = 1; v[kWarp] = 0.85f; v[kChop] = 1; addProgram("Sample Mangler", v);
+
+        // the yum voice (allocation is fine here: constructor)
+        ::dsp::WavData w;
+        if (::dsp::loadWav(mpc::contentPath("yum.wav"), w) && w.numFrames() > 0)
+        {
+            yum_ = w.channels[0];
+            yumRate_ = w.sampleRate;
+        }
+        setText("Feed me.");
+    }
+
+    ~FeedMe() override
+    {
+        { std::lock_guard<std::mutex> lk(wakeMu_); stop_ = true; }
+        wake_.notify_all();
+        if (worker_.joinable()) worker_.join();
+        // the host has stopped calling process() by now
+        if (const FeedSet* fs = feedsPub_.exchange(nullptr))
+        {
+            for (int k = 0; k < fs->count; ++k) delete fs->b[k];
+            delete fs;
+        }
+        delete warpPub_.exchange(nullptr);
+        for (auto& o : oneShot_) delete o.exchange(nullptr);
+        for (auto& r : retired_) r.del();
+    }
+
+    void prepare(double sampleRate, int) override
+    {
+        sr_ = sampleRate > 1000.0 ? sampleRate : 44100.0;
+        for (auto& v : voices_) { v.env.setSampleRate(sr_); v.flt.setSampleRate(sr_); }
+        comb_.assign((size_t)(sr_ * 0.004) + 1, 0.0f);   // allocation: prepare only
+        combIdx_ = 0;
+        dirty_ = true;
+        if (!worker_.joinable()) worker_ = std::thread([this] { run(); });
+    }
+
+    void reset() override
+    {
+        for (auto& v : voices_) { v.env.reset(); v.flt.reset(); v.note = -1; }
+        for (auto& p : pads_) p.on = false;
+        for (auto& k : keyChops_) k.on = false;
+        for (auto& h : held_) h = false;
+        heldCount_ = 0; loopG_ = 0.0f;
+        yumPos_ = -1.0;
+    }
+
+    // ---------------- UI-thread hooks ----------------
+    void parameterChanged(int index, float v) override
+    {
+        if (selfSet_) return;
+        switch (index)
+        {
+            case kSample: posDirty_ = true; break;
+            case kFeed:   if (v >= 0.5f) press(feedReq_); break;
+            case kEmpty:  if (v >= 0.5f) press(emptyReq_); break;
+            case kMutate: if (v >= 0.5f) press(mutateReq_); break;
+            case kMangle: if (v >= 0.5f) press(mangleReq_); break;
+            case kSaveChops: if (v >= 0.5f) press(saveReq_); break;
+            case kOneShot: osPosDirty_ = true; break;
+            case kLoadO1: case kLoadO2: case kLoadO3: if (v >= 0.5f) loadReq_.fetch_or(1u << (index - kLoadO1)); break;
+            default:
+                if ((index >= kWarp && index <= kDrive) || index == kBars) dirty_ = true;
+                if (index >= kPad1 && index < kPad1 + kPads && v >= 0.5f) padTap_.fetch_or(1u << (index - kPad1));
+                break;
+        }
+    }
+
+    bool formatValue(int index, float plain, std::string& out) override
+    {
+        std::lock_guard<std::mutex> lk(textMu_);
+        const int i = (int)std::lround(plain);
+        switch (index)
+        {
+            case kStatus: out = status_; return true;
+            case kSample:
+                if (files_.empty()) out = "(put WAVs in MPC User/Feed Me)";
+                else out = fit(stem(files_[(size_t)std::min(i, (int)files_.size() - 1)]), 30);
+                return true;
+            case kOneShot:
+                if (osFiles_.empty()) out = "(put WAVs in Feed Me/One Shots)";
+                else out = fit(stem(osFiles_[(size_t)std::min(i, (int)osFiles_.size() - 1)]), 30);
+                return true;
+            case kOneShotPos:
+                out = osFiles_.empty() ? "0 / 0" : std::to_string(std::min(getInt(kOneShot), (int)osFiles_.size() - 1) + 1) + " / " + std::to_string(osFiles_.size());
+                return true;
+            case kOsRoot:
+            {
+                static const char* nm[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+                out = std::string(nm[i % 12]) + std::to_string(i / 12 - 2);   // MPC naming: 60 = C3
+                return true;
+            }
+            case kSamplePos:
+                out = files_.empty() ? "0 / 0" : std::to_string(std::min(getInt(kSample), (int)files_.size() - 1) + 1) + " / " + std::to_string(files_.size());
+                return true;
+            case kOrb: out = std::to_string(i / kPhases) + "/5"; return true;
+            case kRingHz: out = std::to_string((int)std::lround(20 + plain * plain * 1200)) + " Hz"; return true;
+            case kO1Det: case kO2Det: case kO3Det: out = (i > 0 ? "+" : "") + std::to_string(i) + "c"; return true;
+            case kO1Oct: case kO2Oct: case kO3Oct: out = (i > 0 ? "+" : "") + std::to_string(i); return true;
+            case kMaster: case kO1Lvl: case kO2Lvl: case kO3Lvl: case kWarp: case kRev: case kStut: case kPitch:
+            case kRing: case kCrush: case kDrive: case kLoopVol: case kReso: case kSustain:
+                out = std::to_string((int)std::lround(plain * 100)) + "%"; return true;
+            case kCutoff:
+                out = plain >= 1000 ? std::to_string((int)(plain / 100) / 10) + "." + std::to_string((int)(plain / 100) % 10) + " kHz"
+                                    : std::to_string((int)std::lround(plain)) + " Hz";
+                return true;
+            case kAttack: case kDecay: case kRelease:
+                out = plain >= 1000 ? std::to_string((int)(plain / 100) / 10) + "." + std::to_string((int)(plain / 100) % 10) + " s"
+                                    : std::to_string((int)std::lround(plain)) + " ms";
+                return true;
+            default: return false;
+        }
+    }
+
+    // Remember what was fed (file paths) so a project reopens with them.
+    void saveExtraState(std::vector<uint8_t>& out) override
+    {
+        std::lock_guard<std::mutex> lk(textMu_);
+        std::string s = "FEEDME1\n";
+        for (auto& p : fedPaths_) s += p + "\n";
+        s += "seed=" + std::to_string(seed_.load()) + "\n";
+        for (int k = 0; k < 3; ++k) if (!osPaths_[k].empty()) s += "os" + std::to_string(k + 1) + "=" + osPaths_[k] + "\n";
+        out.assign(s.begin(), s.end());
+    }
+    void loadExtraState(const uint8_t* data, size_t size) override
+    {
+        std::string s((const char*)data, size);
+        if (s.compare(0, 8, "FEEDME1\n") != 0) return;
+        std::vector<std::string> paths; uint32_t seed = 0; std::string osRestore[3];
+        size_t a = 8;
+        while (a < s.size())
+        {
+            size_t b = s.find('\n', a); if (b == std::string::npos) b = s.size();
+            std::string line = s.substr(a, b - a);
+            if (line.compare(0, 5, "seed=") == 0) seed = (uint32_t)std::strtoul(line.c_str() + 5, nullptr, 10);
+            else if (line.size() > 4 && line[0] == 'o' && line[1] == 's' && line[2] >= '1' && line[2] <= '3' && line[3] == '=')
+                osRestore[line[2] - '1'] = line.substr(4);
+            else if (!line.empty()) paths.push_back(line);
+            a = b + 1;
+        }
+        std::lock_guard<std::mutex> lk(reqMu_);
+        restorePaths_ = paths; restoreSeed_ = seed; restoreReq_ = true;
+        for (int k = 0; k < 3; ++k) restoreOs_[k] = osRestore[k];
+        wake_.notify_all();
+    }
+
+    // ---------------- audio thread ----------------
+    void process(mpc::ProcessContext& ctx) override
+    {
+        inProcess_.store(true, std::memory_order_seq_cst);
+        const FeedSet* fs = feedsPub_.load(std::memory_order_acquire);
+        const Buf* wb = warpPub_.load(std::memory_order_acquire);
+        // drop references to anything no longer published (the worker may free it soon)
+        for (auto& p : pads_)
+        {
+            if (!p.on) continue;
+            bool ok = p.buf == wb && wb;
+            for (int k = 0; fs && k < fs->count && !ok; ++k) ok = p.buf == fs->b[k];
+            if (!ok) p.on = false;
+        }
+        for (auto& k : keyChops_) if (k.on && k.buf != wb) k.on = false;
+        aFeeds_ = fs; aWarp_ = wb;
+        for (int k = 0; k < 3; ++k) aOs_[k] = oneShot_[k].load(std::memory_order_acquire);
+        osLoop_ = getBool(kOsLoop); osRoot_ = getInt(kOsRoot);
+
+        const mpc::Transport& t = ctx.transport;
+        double bpm = (t.valid && t.tempoValid && t.bpm > 20.0) ? t.bpm : (double)getInt(kBpm);
+        const bool hostPlaying = t.valid && t.playing && t.ppqValid;
+        const bool preview = getBool(kPreview);
+        const bool mangle = getInt(kMode) == 1;
+        const int trig = getInt(kLoopTrig);   // 0 Key, 1 Auto, 2 Off
+        const bool keyTrig = trig == 0;
+        const double ppqPerSample = bpm / 60.0 / sr_;
+        // Loop gate. Key: only while a key/pad is held (position still from the song when the
+        // sequencer runs, otherwise it starts on the first key). Auto: follows the sequencer / Preview.
+        auto gate = [&]() { return !mangle && wb && trig != 2 && (keyTrig ? heldCount_ > 0 : (hostPlaying || preview)); };
+        auto ppqAt = [&](int c) { return hostPlaying ? t.ppqPos + c * ppqPerSample : freePpq_ + c * ppqPerSample; };
+        bpm_.store((float)bpm);
+        loopRunning_.store(gate());
+        beat_.store(gate() ? (int)std::floor(ppqAt(0)) : -1);
+
+        if (auto taps = padTap_.exchange(0))   // pads tapped on the screen
+            for (int i = 0; i < kPads; ++i) if (taps & (1u << i)) { if (mangle) chopHit(i, 1.0f); else hitPad(i, 1.0f); }
+
+        if (int y = yumReq_.exchange(0); y > 0 && !yum_.empty())
+        {
+            yumPos_ = 0.0; yumPh_ = 0.0f;
+            yumStep_ = (2.3 + y * 0.06) * yumRate_ / sr_;
+        }
+
+        // control-rate parameter reads
+        for (int k = 0; k < 3; ++k)
+        {
+            const int b = kO1Wave + k * 4;
+            wave_[k] = getInt(b); oct_[k] = getInt(b + 1); det_[k] = (float)getInt(b + 2); lvl_[k] = get(b + 3) * 0.33f;
+        }
+        const float cutoff = get(kCutoff), reso = get(kReso);
+        for (auto& v : voices_)
+        {
+            v.flt.set(cutoff, reso * 0.95f);
+            v.env.set(get(kAttack), get(kDecay), get(kSustain), get(kRelease));
+        }
+
+        int cursor = 0;
+        for (int e = 0; e < ctx.numMidiEvents; ++e)
+        {
+            const mpc::MidiEvent& ev = ctx.midi[e];
+            const int at = mpc::clamp(ev.sampleOffset, 0, ctx.numFrames);
+            if (at > cursor) render(ctx, cursor, at - cursor, ppqAt(cursor), ppqPerSample, gate());
+            cursor = std::max(cursor, at);
+            const int before = heldCount_;
+            handleMidi(ev, mangle);
+            if (keyTrig && !hostPlaying && before == 0 && heldCount_ > 0) freePpq_ = -at * ppqPerSample;   // loop starts on the key
+        }
+        if (cursor < ctx.numFrames) render(ctx, cursor, ctx.numFrames - cursor, ppqAt(cursor), ppqPerSample, gate());
+
+        if (!hostPlaying)
+        {
+            const bool run = keyTrig ? heldCount_ > 0 : preview;
+            freePpq_ = run ? freePpq_ + ctx.numFrames * ppqPerSample : 0.0;
+        }
+        int act = 0; for (auto& v : voices_) act += v.env.isActive() ? 1 : 0;
+        activeVoices_.store(act);
+        blocks_.fetch_add(1, std::memory_order_seq_cst);
+        inProcess_.store(false, std::memory_order_seq_cst);
+    }
+
+private:
+    struct Voice
+    {
+        int note = -1; uint64_t age = 0; bool held = false;
+        float ph[3] {}; double wpos[3] {};
+        mpc::dsp::ADSR env; mpc::dsp::SVF flt;
+    };
+    struct Pad { const Buf* buf = nullptr; int pos = 0, end = 0; float gain = 0; bool on = false; };
+    struct KeyChop { const Buf* buf = nullptr; int start = 0, len = 0; double pos = 0, rate = 1; float gain = 0; bool on = false; };
+
+    std::vector<float> defaults() const
+    {
+        std::vector<float> v; for (int i = 0; i < numParams(); ++i) v.push_back(param(i).def); return v;
+    }
+
+    int padForNote(int note) const
+    {
+        const bool classic = getInt(kNoteMap) == 1;
+        for (int i = 0; i < kPads; ++i) if ((classic ? kClassicMap[i] : 36 + i) == note) return i;
+        return -1;
+    }
+
+    void handleMidi(const mpc::MidiEvent& ev, bool mangle)
+    {
+        if (ev.isNoteOn() && !held_[ev.note() & 127]) { held_[ev.note() & 127] = true; ++heldCount_; }
+        else if (ev.isNoteOff() && held_[ev.note() & 127]) { held_[ev.note() & 127] = false; --heldCount_; }
+        else if (ev.isAllNotesOff()) { for (auto& h : held_) h = false; heldCount_ = 0; }
+
+        if (mangle)   // Sample Mangle: pads = 16 chops, other keys play the last chop melodically
+        {
+            if (ev.isNoteOn())
+            {
+                const int pi = padForNote(ev.note());
+                if (pi >= 0) chopHit(pi, ev.velocity() / 127.0f);
+                else keyChop(ev.note(), ev.velocity() / 127.0f);
+            }
+            return;
+        }
+        const bool mpcMode = getBool(kMpc);
+        if (ev.isNoteOn())
+        {
+            if (mpcMode) { const int pi = padForNote(ev.note()); if (pi >= 0) { hitPad(pi, ev.velocity() / 127.0f); return; } }
+            noteOn(ev.note());
+        }
+        else if (ev.isNoteOff())
+        {
+            if (mpcMode && padForNote(ev.note()) >= 0) return;
+            for (auto& v : voices_) if (v.note == ev.note() && v.held) { v.held = false; v.env.noteOff(); }
+        }
+        else if (ev.isAllNotesOff())
+            for (auto& v : voices_) { v.held = false; v.env.noteOff(); }
+    }
+
+    void hitPad(int i, float vel)
+    {
+        Pad& p = pads_[(size_t)i];
+        if (i < kMaxFeeds)
+        {
+            if (!aFeeds_ || i >= aFeeds_->count) { padFeedReq_.store(true); return; }   // empty feed pad: feed the pick
+            p.buf = aFeeds_->b[i]; p.pos = 0; p.end = p.buf->n;
+        }
+        else
+        {
+            if (!aWarp_) return;
+            const int slice = aWarp_->n / 11;
+            p.buf = aWarp_; p.pos = (i - kMaxFeeds) * slice; p.end = p.pos + slice;
+        }
+        p.gain = vel; p.on = true;
+        padLit_.fetch_or(1u << i);
+    }
+
+    void chopHit(int i, float vel)
+    {
+        padLit_.fetch_or(1u << i);
+        if (!aWarp_) { needMangle_.store(true); return; }
+        const int slice = aWarp_->n / kPads;
+        Pad& p = pads_[(size_t)i];
+        p.buf = aWarp_; p.pos = i * slice; p.end = p.pos + slice; p.gain = vel; p.on = true;
+        lastChop_ = i;
+    }
+
+    void keyChop(int note, float vel)
+    {
+        if (!aWarp_) { needMangle_.store(true); return; }
+        KeyChop& k = keyChops_[(size_t)(nextKeyChop_++ % (int)keyChops_.size())];
+        const int slice = aWarp_->n / kPads;
+        k.buf = aWarp_; k.start = lastChop_ * slice; k.len = slice; k.pos = 0.0;
+        k.rate = std::pow(2.0, (note - 60) / 12.0); k.gain = vel; k.on = true;
+    }
+
+    void noteOn(int note)
+    {
+        Voice* v = nullptr;
+        for (auto& x : voices_) if (!x.env.isActive()) { v = &x; break; }
+        if (!v) for (auto& x : voices_) if (!v || x.age < v->age) v = &x;   // steal the oldest
+        v->note = note; v->held = true; v->age = ++voiceAge_;
+        for (int k = 0; k < 3; ++k) { v->ph[k] = 0.f; v->wpos[k] = 0.0; }
+        v->flt.reset(); v->env.reset(); v->env.noteOn();
+    }
+
+    void render(mpc::ProcessContext& ctx, int start, int num, double ppqStart, double ppqPerSample, bool loopOn)
+    {
+        float* L = ctx.outputs[0];
+        float* R = ctx.numOutputs > 1 ? ctx.outputs[1] : nullptr;
+        const float master = get(kMaster), loopVol = get(kLoopVol);
+        const double beats = (double)kBarsOf[mpc::clamp(getInt(kBars), 0, 2)] * 4.0;
+        const Buf* wb = aWarp_;
+        const int wlen = wb ? wb->n : 0;
+        const float gStep = 1.0f - std::exp(-1.0f / (0.005f * (float)sr_));
+
+        // per-voice oscillator increments, computed once per chunk (no pow per sample)
+        float inc[kVoices][3]; double winc[kVoices][3], osInc[kVoices][3];
+        for (int vi = 0; vi < kVoices; ++vi)
+        {
+            const Voice& v = voices_[(size_t)vi];
+            if (!v.env.isActive()) continue;
+            for (int k = 0; k < 3; ++k)
+            {
+                const float semis = (float)(v.note - 69) + 12.0f * (float)oct_[k] + det_[k] / 100.0f;
+                inc[vi][k] = 440.0f * std::pow(2.0f, semis / 12.0f) / (float)sr_;
+                winc[vi][k] = std::pow(2.0, ((double)(v.note - 60) + 12.0 * oct_[k] + det_[k] / 100.0) / 12.0);
+                osInc[vi][k] = std::pow(2.0, ((double)(v.note - osRoot_) + 12.0 * oct_[k] + det_[k] / 100.0) / 12.0);
+            }
+        }
+
+        for (int i = start; i < start + num; ++i)
+        {
+            float l = 0.f, r = 0.f;
+            loopG_ += ((loopOn ? 1.0f : 0.0f) - loopG_) * gStep;   // ~5 ms fade in/out
+            if (wlen > 0 && loopG_ > 1.0e-4f)
+            {
+                double ph = std::fmod(ppqStart + (i - start) * ppqPerSample, beats) / beats;
+                if (ph < 0) ph += 1.0;
+                const int idx = mpc::clamp((int)(ph * wlen), 0, wlen - 1);
+                const float g = loopVol * loopG_;
+                l += wb->l[(size_t)idx] * g; r += wb->r[(size_t)idx] * g;
+            }
+
+            float syn = 0.f;
+            for (int vi = 0; vi < kVoices; ++vi)
+            {
+                Voice& v = voices_[(size_t)vi];
+                if (!v.env.isActive()) continue;
+                float s = 0.f;
+                for (int k = 0; k < 3; ++k)
+                {
+                    float o = 0.f;
+                    if (wave_[k] == 5)   // One-Shot keygroup: the loaded sample, pitched from its root note
+                    {
+                        const Buf* ob = aOs_[k];
+                        if (ob && ob->n > 1)
+                        {
+                            const int i0 = (int)v.wpos[k];
+                            if (i0 + 1 < ob->n)
+                            {
+                                const float fr = (float)(v.wpos[k] - i0);
+                                o = 0.5f * ((ob->l[(size_t)i0] + ob->r[(size_t)i0]) * (1 - fr) + (ob->l[(size_t)i0 + 1] + ob->r[(size_t)i0 + 1]) * fr);
+                                v.wpos[k] += osInc[vi][k];
+                                if (osLoop_ && v.wpos[k] >= ob->n - 1) v.wpos[k] = std::fmod(v.wpos[k], (double)(ob->n - 1));
+                            }
+                        }
+                        s += o * lvl_[k] * 3.0f;   // one-shots are already full-range: undo the synth's headroom
+                        continue;
+                    }
+                    if (wave_[k] == 4 && wlen > 0)
+                    {
+                        const int idx = (int)v.wpos[k] % wlen;
+                        o = 0.5f * (wb->l[(size_t)idx] + wb->r[(size_t)idx]);
+                        v.wpos[k] += winc[vi][k]; if (v.wpos[k] >= wlen) v.wpos[k] -= wlen;
+                    }
+                    else
+                    {
+                        const float p = v.ph[k], dt = inc[vi][k];
+                        switch (wave_[k])
+                        {
+                            case 0: o = 2.f * p - 1.f - polyBlep(p, dt); break;
+                            case 1: { float q = p + 0.5f; if (q >= 1.f) q -= 1.f;
+                                      o = (p < 0.5f ? 1.f : -1.f) + polyBlep(p, dt) - polyBlep(q, dt); break; }
+                            case 2: o = 1.f - 4.f * std::fabs(p - 0.5f); break;
+                            default: o = 1.f - 4.f * std::fabs(p - 0.5f); o = o * (1.5f - 0.5f * o * o); break;   // sine-ish (also warp with nothing fed)
+                        }
+                        v.ph[k] = p + dt; if (v.ph[k] >= 1.f) v.ph[k] -= 1.f;
+                    }
+                    s += o * lvl_[k];
+                }
+                syn += v.flt.process(s, mpc::dsp::SVF::Mode::Lowpass) * v.env.process();
+            }
+            l += syn * 0.5f; r += syn * 0.5f;
+
+            for (auto& p : pads_)
+            {
+                if (!p.on) continue;
+                const int left = p.end - p.pos;
+                const float fade = left < 256 ? (float)left / 256.f : 1.f;
+                l += p.buf->l[(size_t)p.pos] * p.gain * fade;
+                r += p.buf->r[(size_t)p.pos] * p.gain * fade;
+                if (++p.pos >= p.end) p.on = false;
+            }
+            for (auto& k : keyChops_)   // chops played melodically from the keys
+            {
+                if (!k.on) continue;
+                const int j = (int)k.pos;
+                if (j + 1 >= k.len) { k.on = false; continue; }
+                const float fr = (float)(k.pos - j);
+                const float fade = std::min(1.0f, (float)(k.len - j) / 256.0f);
+                const size_t a = (size_t)(k.start + j);
+                l += (k.buf->l[a] * (1 - fr) + k.buf->l[a + 1] * fr) * k.gain * fade;
+                r += (k.buf->r[a] * (1 - fr) + k.buf->r[a + 1] * fr) * k.gain * fade;
+                k.pos += k.rate;
+            }
+
+            if (yumPos_ >= 0.0)   // robot elf: pitched up, ring-modded, metallic comb, high-passed
+            {
+                const int i0 = (int)yumPos_;
+                if (i0 + 1 >= (int)yum_.size()) yumPos_ = -1.0;
+                else
+                {
+                    const float fr = (float)(yumPos_ - i0);
+                    const float s = yum_[(size_t)i0] * (1 - fr) + yum_[(size_t)i0 + 1] * fr;
+                    yumPh_ += 95.0f / (float)sr_; if (yumPh_ >= 1.f) yumPh_ -= 1.f;
+                    const float x = s * 0.75f + s * (yumPh_ < 0.5f ? 1.f : -1.f);
+                    float& d = comb_[(size_t)combIdx_];
+                    const float y = x + d * 0.4f; d = y;
+                    if (++combIdx_ >= (int)comb_.size()) combIdx_ = 0;
+                    hpY_ = 0.96f * (hpY_ + y - hpX_); hpX_ = y;
+                    l += hpY_ * 0.7f; r += hpY_ * 0.7f;
+                    yumPos_ += yumStep_;
+                }
+            }
+
+            L[i] = softClip(l * master);
+            if (R) R[i] = softClip(r * master);
+        }
+    }
+
+    // ---------------- worker thread ----------------
+    static bool press(std::atomic<bool>& req) { req.store(true); return true; }
+
+    void setSelf(int index, float plain)
+    {
+        selfSet_ = true; set(index, plain); selfSet_ = false;
+        notifyHostParameterChanged(index);
+    }
+    void bump(int index) { setSelf(index, (float)((getInt(index) + 1) % 1000)); }
+    void release(int index) { if (getNormalised(index) > 0.0f) setSelf(index, 0.0f); }
+    void setText(const std::string& s) { std::lock_guard<std::mutex> lk(textMu_); status_ = s; }
+    void say(const std::string& s) { setText(s); bump(kStatus); }
+    static std::string fit(const std::string& s, size_t n) { return s.size() <= n ? s : s.substr(0, n - 3) + "..."; }
+
+    struct Retired
+    {
+        const Buf* b = nullptr; const FeedSet* f = nullptr; uint64_t at = 0;
+        void del() { delete b; delete f; b = nullptr; f = nullptr; }
+    };
+    void retire(const Buf* b, const FeedSet* f) { if (b || f) retired_.push_back({ b, f, blocks_.load() }); }
+    void collect()
+    {
+        // safe once the audio thread has started a block after retirement, or is not inside one
+        const bool idle = !inProcess_.load(std::memory_order_seq_cst);
+        const uint64_t now = blocks_.load(std::memory_order_seq_cst);
+        for (auto& r : retired_) if (idle || now > r.at + 1) r.del();
+        retired_.erase(std::remove_if(retired_.begin(), retired_.end(), [](const Retired& r) { return !r.b && !r.f; }), retired_.end());
+    }
+
+    WarpParams readWarp() const
+    {
+        WarpParams p;
+        std::memset(&p, 0, sizeof p);
+        p.amount = get(kWarp); p.rev = get(kRev); p.stut = get(kStut); p.pitch = get(kPitch); p.ring = get(kRing);
+        p.ringHz = get(kRingHz); p.crush = get(kCrush); p.drive = get(kDrive); p.chop = getInt(kChop);
+        return p;
+    }
+
+    void rerender()
+    {
+        lastWarp_ = readWarp(); lastBpm_ = bpm_.load(); lastBars_ = getInt(kBars); dirty_ = false;
+        const FeedSet* fs = feedsPub_.load();
+        Buf* fresh = fs ? renderWarp(*fs, lastWarp_, lastBpm_, kBarsOf[mpc::clamp(lastBars_, 0, 2)], sr_, seed_.load()) : nullptr;
+        retire(warpPub_.exchange(fresh, std::memory_order_acq_rel), nullptr);
+    }
+
+    static std::vector<std::string> listWavs(const std::vector<std::string>& dirs)
+    {
+        std::vector<std::pair<time_t, std::string>> found;
+        for (const std::string& dir : dirs)
+        {
+            DIR* d = opendir(dir.c_str());
+            if (!d) continue;
+            while (dirent* e = readdir(d))
+            {
+                std::string n = e->d_name;
+                if (n.empty() || n[0] == '.') continue;
+                const std::string ln = lower(n);
+                if (ln.size() < 5 || ln.compare(ln.size() - 4, 4, ".wav") != 0) continue;
+                struct stat st; const std::string full = dir + "/" + n;
+                if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) found.push_back({ st.st_mtime, full });
+            }
+            closedir(d);
+        }
+        std::stable_sort(found.begin(), found.end(), [](auto& a, auto& b) { return a.first > b.first; });   // newest first
+        std::vector<std::string> list; for (auto& f : found) list.push_back(f.second);
+        return list;
+    }
+
+    void scanFiles()
+    {
+        auto list = listWavs(folders_);
+        std::vector<std::string> os = listWavs({ drive_ + "/Feed Me/One Shots" });
+        for (auto& f : list) os.push_back(f);   // one-shots folder first, then everything you can feed
+        bool changed, osChanged;
+        {
+            std::lock_guard<std::mutex> lk(textMu_);
+            changed = list != files_; if (changed) files_ = list;
+            osChanged = os != osFiles_; if (osChanged) osFiles_ = os;
+        }
+        if (changed || osChanged) requestDisplayUpdate();
+        if (changed) posDirty_ = true;
+        if (osChanged) osPosDirty_ = true;
+    }
+
+    // Decode a WAV to the session rate (worker thread only). nullptr on failure.
+    Buf* decode(const std::string& path, double maxSeconds)
+    {
+        ::dsp::WavData w;
+        if (!::dsp::loadWav(path, w) || w.numFrames() < 64) return nullptr;
+        const size_t inFrames = std::min(w.numFrames(), (size_t)(w.sampleRate * maxSeconds));
+        const double ratio = w.sampleRate / sr_;
+        const int outN = std::max(64, (int)(inFrames / ratio));
+        Buf* b = new Buf; b->n = outN; b->l.resize((size_t)outN); b->r.resize((size_t)outN);
+        const auto& c0 = w.channels[0]; const auto& c1 = w.channels.size() > 1 ? w.channels[1] : w.channels[0];
+        for (int i = 0; i < outN; ++i)   // linear resample to the session rate
+        {
+            const double x = i * ratio; const size_t a = std::min((size_t)x, inFrames - 1), bb = std::min(a + 1, inFrames - 1);
+            const float f = (float)(x - (double)a);
+            b->l[(size_t)i] = c0[a] * (1 - f) + c0[bb] * f;
+            b->r[(size_t)i] = c1[a] * (1 - f) + c1[bb] * f;
+        }
+        return b;
+    }
+
+    void loadOneShot(int k, const std::string& path, bool announce)
+    {
+        Buf* b = decode(path, 60.0);
+        if (!b) { if (announce) say("Can't load that one-shot."); return; }
+        retire(oneShot_[k].exchange(b, std::memory_order_acq_rel), nullptr);
+        { std::lock_guard<std::mutex> lk(textMu_); osPaths_[k] = path; }
+        if (announce)
+        {
+            setSelf(kO1Wave + k * 4, 5.0f);   // switch that oscillator to One-Shot
+            say("Osc " + std::to_string(k + 1) + ": " + fit(stem(path), 22));
+        }
+    }
+    void clearOneShot(int k)
+    {
+        retire(oneShot_[k].exchange(nullptr, std::memory_order_acq_rel), nullptr);
+        std::lock_guard<std::mutex> lk(textMu_); osPaths_[k].clear();
+    }
+
+    // Load one WAV into the next feed slot (worker thread only).
+    bool feedPath(const std::string& path, bool sayYum)
+    {
+        const FeedSet* cur = feedsPub_.load();
+        const int n = cur ? cur->count : 0;
+        if (n >= kMaxFeeds) { say("I'm full. Hit EMPTY."); return false; }
+        ::dsp::WavData w;
+        if (!::dsp::loadWav(path, w) || w.numFrames() < 64) { say("Can't chew that file."); return false; }
+        const size_t inFrames = std::min(w.numFrames(), (size_t)(w.sampleRate * 30.0));
+        const double ratio = w.sampleRate / sr_;
+        const int outN = std::max(64, (int)(inFrames / ratio));
+        Buf* b = new Buf; b->n = outN; b->l.resize((size_t)outN); b->r.resize((size_t)outN);
+        const auto& c0 = w.channels[0]; const auto& c1 = w.channels.size() > 1 ? w.channels[1] : w.channels[0];
+        for (int i = 0; i < outN; ++i)   // linear resample to the session rate
+        {
+            const double x = i * ratio; const size_t a = std::min((size_t)x, inFrames - 1), bb = std::min(a + 1, inFrames - 1);
+            const float f = (float)(x - (double)a);
+            b->l[(size_t)i] = c0[a] * (1 - f) + c0[bb] * f;
+            b->r[(size_t)i] = c1[a] * (1 - f) + c1[bb] * f;
+        }
+        FeedSet* next = new FeedSet;
+        if (cur) *next = *cur;
+        next->b[n] = b; next->count = n + 1;
+        retire(nullptr, feedsPub_.exchange(next, std::memory_order_acq_rel));   // the old set struct only; its bufs live on
+        { std::lock_guard<std::mutex> lk(textMu_); fedPaths_.push_back(path); }
+        if (seedOnFeed_) seed_ = (uint32_t)std::rand() * 2654435761u + 1u;
+        rerender();
+        if (sayYum)
+        {
+            yumReq_.store(n + 1);
+            say(n + 1 < kMaxFeeds ? "Yum. Feed me more." : "Yum. ...I'm stuffed.");
+        }
+        return true;
+    }
+
+    void emptyBelly()
+    {
+        const FeedSet* old = feedsPub_.exchange(nullptr, std::memory_order_acq_rel);
+        if (old) for (int k = 0; k < old->count; ++k) retire(old->b[k], nullptr);
+        retire(warpPub_.exchange(nullptr, std::memory_order_acq_rel), old);
+        { std::lock_guard<std::mutex> lk(textMu_); fedPaths_.clear(); }
+    }
+
+    static void put16(FILE* f, uint32_t v, int bytes) { for (int b = 0; b < bytes; ++b) std::fputc((int)((v >> (8 * b)) & 0xff), f); }
+    static bool writeWav(const std::string& path, const float* L, const float* R, int n, int sr)
+    {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) return false;
+        const uint32_t data = (uint32_t)n * 4u;
+        std::fputs("RIFF", f); put16(f, 36 + data, 4); std::fputs("WAVEfmt ", f);
+        put16(f, 16, 4); put16(f, 1, 2); put16(f, 2, 2); put16(f, (uint32_t)sr, 4); put16(f, (uint32_t)sr * 4u, 4); put16(f, 4, 2); put16(f, 16, 2);
+        std::fputs("data", f); put16(f, data, 4);
+        for (int i = 0; i < n; ++i)
+            for (float x : { L[i], R[i] })
+                put16(f, (uint32_t)(uint16_t)(int16_t)std::lround(mpc::clamp(x, -1.0f, 1.0f) * 32767.0f), 2);
+        const bool ok = std::ferror(f) == 0;
+        std::fclose(f);
+        return ok;
+    }
+
+    // Write the 16 chops (and the whole mangled loop) to MPC User/Feed Me/Mangled/<name>/ for drum programs.
+    void saveChops()
+    {
+        const Buf* wb = warpPub_.load();   // only this thread retires it, so it stays alive here
+        if (!wb) { say("Feed me, then press MANGLE."); return; }
+        std::string name;
+        { std::lock_guard<std::mutex> lk(textMu_); name = fedPaths_.empty() ? std::string("feedme") : stem(fedPaths_[0]); }
+        for (auto& c : name) if (c == '/' || c == '\\' || c == ':') c = '_';
+        name = fit(name, 24) + " mangle " + std::to_string(seed_.load() % 10000);
+        const std::string base = drive_ + "/Feed Me/Mangled", dir = base + "/" + name;
+        mkdir((drive_ + "/Feed Me").c_str(), 0775); mkdir(base.c_str(), 0775); mkdir(dir.c_str(), 0775);
+        const int slice = wb->n / kPads, sr = (int)std::lround(sr_);
+        bool ok = writeWav(dir + "/" + name + " loop.wav", wb->l.data(), wb->r.data(), wb->n, sr);
+        for (int i = 0; i < kPads && ok; ++i)
+        {
+            char num[8]; std::snprintf(num, sizeof num, "%02d", i + 1);
+            ok = writeWav(dir + "/" + name + " chop " + num + ".wav", wb->l.data() + i * slice, wb->r.data() + i * slice, slice, sr);
+        }
+        say(ok ? "Saved 16 chops: Feed Me/Mangled" : "Couldn't save the chops.");
+    }
+
+    std::string pickedPath()
+    {
+        std::lock_guard<std::mutex> lk(textMu_);
+        if (files_.empty()) return {};
+        return files_[(size_t)std::min(getInt(kSample), (int)files_.size() - 1)];
+    }
+
+    void run()
+    {
+        const char* user = userDrive();
+        std::string drive = user ? std::string(user) : std::string();
+        if (drive.empty())   // the drive holding "VST2 Plugins"
+        {
+            const std::string pf = mpc::detail::computePluginFolder();
+            auto k = pf.find("/VST2 Plugins");
+            drive = k == std::string::npos ? std::string("/tmp") : pf.substr(0, k);
+        }
+        folders_ = { drive + "/Feed Me", drive + "/From Computer" };
+        drive_ = drive;
+        mkdir((drive + "/Feed Me").c_str(), 0775);
+        mkdir((drive + "/Feed Me/One Shots").c_str(), 0775);
+        std::srand((unsigned)std::chrono::steady_clock::now().time_since_epoch().count());
+        scanFiles();
+        say(feedsPub_.load() ? "Yum. Feed me more." : "Feed me.");
+
+        auto lastScan = std::chrono::steady_clock::now();
+        int phase = 0;
+        while (true)
+        {
+            {
+                std::unique_lock<std::mutex> lk(wakeMu_);
+                wake_.wait_for(lk, std::chrono::milliseconds(80), [this] { return stop_; });
+                if (stop_) return;
+            }
+            bool restore = false; std::vector<std::string> paths; uint32_t rseed = 0;
+            {
+                std::lock_guard<std::mutex> lk(reqMu_);
+                if (restoreReq_) { restore = true; restoreReq_ = false; paths.swap(restorePaths_); rseed = restoreSeed_; }
+            }
+            if (restore)   // a project or preset was loaded: refeed quietly, same chop
+            {
+                emptyBelly();
+                seedOnFeed_ = false; if (rseed) seed_ = rseed;
+                for (auto& p : paths) feedPath(p, false);
+                std::string os[3];
+                { std::lock_guard<std::mutex> lk(reqMu_); for (int k = 0; k < 3; ++k) os[k] = restoreOs_[k]; }
+                for (int k = 0; k < 3; ++k) { if (!os[k].empty()) loadOneShot(k, os[k], false); else clearOneShot(k); }
+                seedOnFeed_ = true;
+                say(feedsPub_.load() ? "Yum. Feed me more." : "Feed me.");
+            }
+            if (feedReq_.exchange(false) || padFeedReq_.exchange(false))
+            {
+                const std::string p = pickedPath();
+                if (p.empty()) say("Put WAVs in MPC User/Feed Me");
+                else feedPath(p, true);
+                release(kFeed);
+            }
+            if (emptyReq_.exchange(false)) { emptyBelly(); say("Feed me."); release(kEmpty); }
+            if (mangleReq_.exchange(false))
+            {
+                if (!feedsPub_.load())
+                {
+                    const std::string p = pickedPath();
+                    if (p.empty()) say("Put WAVs in MPC User/Feed Me");
+                    else feedPath(p, true);
+                }
+                if (feedsPub_.load())
+                {
+                    seed_ = (uint32_t)std::rand() * 2654435761u + 1u;
+                    rerender();
+                    setSelf(kMode, 1.0f);
+                    say("Mangled! 16 chops on the pads.");
+                }
+                release(kMangle);
+            }
+            if (saveReq_.exchange(false)) { saveChops(); release(kSaveChops); }
+            if (needMangle_.exchange(false)) say("Feed me, then press MANGLE.");
+            if (mutateReq_.exchange(false))
+            {
+                if (!feedsPub_.load()) say("Feed me first.");
+                else { seed_ = (uint32_t)std::rand() * 2654435761u + 1u; rerender(); say("Mutated."); }
+                release(kMutate);
+            }
+            if (feedsPub_.load() && (dirty_ || readWarp() != lastWarp_ || std::fabs(bpm_.load() - lastBpm_) > 0.01f || getInt(kBars) != lastBars_))
+                rerender();
+
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastScan > std::chrono::seconds(4)) { scanFiles(); lastScan = now; }
+            if (posDirty_.exchange(false)) bump(kSamplePos);
+            if (osPosDirty_.exchange(false)) bump(kOneShotPos);
+            if (auto lr = loadReq_.exchange(0))
+            {
+                std::string p;
+                { std::lock_guard<std::mutex> lk(textMu_); if (!osFiles_.empty()) p = osFiles_[(size_t)std::min(getInt(kOneShot), (int)osFiles_.size() - 1)]; }
+                for (int k = 0; k < 3; ++k)
+                    if (lr & (1u << k))
+                    {
+                        if (p.empty()) say("Put WAVs in Feed Me/One Shots");
+                        else loadOneShot(k, p, true);
+                        release(kLoadO1 + k);
+                    }
+            }
+
+            // the feed circle: size = how full it is, phase = spin (faster when fuller)
+            const FeedSet* fs = feedsPub_.load();
+            const int size = fs ? fs->count : 0;
+            phase = (phase + 1 + size / 2) % kPhases;
+            {   // light the pads that were hit since the last tick, turn the rest off
+                const uint32_t lit = padLit_.exchange(0);
+                for (int i = 0; i < kPads; ++i)
+                {
+                    const bool on = (lit >> i) & 1u;
+                    if (on || getBool(kPad1 + i)) setSelf(kPad1 + i, on ? 1.0f : 0.0f);
+                }
+            }
+            setSelf(kOrb, (float)(size * kPhases + phase));
+            collect();
+        }
+    }
+
+    // audio-thread state
+    std::array<Voice, kVoices> voices_;
+    std::array<Pad, kPads> pads_;
+    std::array<KeyChop, 8> keyChops_;
+    int nextKeyChop_ = 0, lastChop_ = 0, heldCount_ = 0;
+    bool held_[128] {};
+    float loopG_ = 0.0f;
+    double freePpq_ = 0.0;
+    uint64_t voiceAge_ = 0;
+    int wave_[3] {}, oct_[3] {}; float det_[3] {}, lvl_[3] {};
+    const FeedSet* aFeeds_ = nullptr; const Buf* aWarp_ = nullptr;
+    const Buf* aOs_[3] {}; bool osLoop_ = false; int osRoot_ = 60;
+    double sr_ = 44100.0;
+    std::vector<float> yum_; double yumRate_ = 44100.0, yumPos_ = -1.0, yumStep_ = 1.0; float yumPh_ = 0.f;
+    std::vector<float> comb_; int combIdx_ = 0; float hpX_ = 0.f, hpY_ = 0.f;
+
+    // shared
+    std::atomic<const FeedSet*> feedsPub_ { nullptr };
+    std::atomic<const Buf*> warpPub_ { nullptr };
+    std::atomic<const Buf*> oneShot_[3] { { nullptr }, { nullptr }, { nullptr } };
+    std::atomic<uint32_t> loadReq_ { 0 };
+    std::atomic<bool> osPosDirty_ { false };
+    std::atomic<bool> inProcess_ { false };
+    std::atomic<uint64_t> blocks_ { 0 };
+    std::atomic<float> bpm_ { 90.f };
+    std::atomic<bool> loopRunning_ { false };
+    std::atomic<int> beat_ { -1 }, activeVoices_ { 0 }, yumReq_ { 0 };
+    std::atomic<bool> feedReq_ { false }, emptyReq_ { false }, mutateReq_ { false }, padFeedReq_ { false };
+    std::atomic<bool> mangleReq_ { false }, saveReq_ { false }, needMangle_ { false };
+    std::atomic<uint32_t> padTap_ { 0 }, padLit_ { 0 };
+    std::atomic<bool> posDirty_ { false }, dirty_ { true };
+    std::atomic<uint32_t> seed_ { 12345u };
+    static thread_local bool selfSet_;   // per thread: only the worker's own screen updates are skipped
+    bool seedOnFeed_ = true;
+
+    // worker state
+    std::thread worker_;
+    std::mutex wakeMu_; std::condition_variable wake_; bool stop_ = false;
+    std::vector<Retired> retired_;
+    std::vector<std::string> folders_;
+    std::string drive_;
+    WarpParams lastWarp_ {}; float lastBpm_ = 0.f; int lastBars_ = -1;
+    std::string restoreOs_[3];
+    std::mutex reqMu_; bool restoreReq_ = false; std::vector<std::string> restorePaths_; uint32_t restoreSeed_ = 0;
+
+    // text for the screen (guarded)
+    std::mutex textMu_;
+    std::string status_;
+    std::vector<std::string> files_, fedPaths_, osFiles_;
+    std::string osPaths_[3];
+
+    std::vector<std::string> ids_, names_, padIds_, padNames_;   // backing storage for generated param strings
+};
+
+thread_local bool FeedMe::selfSet_ = false;
+
+MPC_PLUGIN_ENTRY(FeedMe)

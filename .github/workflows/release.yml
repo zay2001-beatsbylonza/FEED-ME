@@ -1,0 +1,31 @@
+# Builds FEED ME for both MPC generations with Akai's SDK (via Open MPC's release workflow),
+# runs the catalog checks, and makes the release zips.
+#   - Every push to main: a check build only (dry run, zips kept as run artifacts).
+#   - Actions > Release > Run workflow, with the version (must match plugins/FeedMe/plugin.json):
+#     builds and attaches the zips to a DRAFT release tagged v<version>. Test the zip, then publish the draft.
+name: Release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, e.g. 1.1.0 (same as plugins/FeedMe/plugin.json)
+        required: true
+      dry_run:
+        description: Build and check only, no draft release
+        type: boolean
+        default: false
+jobs:
+  release:
+    uses: open-mpc/mpc-vst-plugins/.github/workflows/vst-release.yml@ec87919e20c9a95542b0d77929438df4f8eddcaa
+    permissions: { contents: write }
+    with:
+      tools_ref: ec87919e20c9a95542b0d77929438df4f8eddcaa
+      tag: v${{ inputs.version || '1.1.0' }}
+      version: ${{ inputs.version || '1.1.0' }}
+      sdk_project: plugins/FeedMe
+      plugin_id: feed-me
+      license: MIT
+      about: "7-voice, 3-oscillator warp synth: feed it WAVs and it mangles them into a tempo-synced loop or 16 pad chops; one-shot keygroups on any oscillator."
+      dry_run: ${{ github.event_name == 'push' || inputs.dry_run }}
