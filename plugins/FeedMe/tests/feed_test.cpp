@@ -38,6 +38,7 @@ struct Rig
 int main()
 {
     setenv("FEEDME_USER_DRIVE", "/tmp/mpcuser", 1);
+    std::remove("/tmp/mpcuser/Feed Me/Pad Notes.txt");   // start as an MPC that never LEARNed
     std::vector<uint8_t> saved;
     {
         Rig r;
@@ -100,7 +101,7 @@ int main()
         // empty feed pad 4 feeds the picked sample
         r.run(2, { mpc::MidiEvent::noteOn(9, 27, 127) }); r.wait(500); r.run(2); r.wait(200);
         CHECK(r.fm.getInt(kOrb) / kPhases == 4, "MPC Mode: tapping empty pad 4 feeds it");
-        r.fm.set(kNoteMap, 2);   // Classic: pad 1 = note 37
+        r.fm.set(kNoteMap, 3);   // Classic: pad 1 = note 37
         CHECK(r.run(20, { mpc::MidiEvent::noteOn(9, 37, 127) }) > 0.05f, "Classic note map: note 37 hits pad 1");
         r.fm.set(kNoteMap, 0); r.fm.set(kMpc, 0); r.run(400);
 
@@ -162,12 +163,16 @@ int main()
         CHECK(r.text(kLastNote) == "LEARN: hit pad 1 of 16", "LEARN asks for pad 1");
         for (int i = 0; i < 16; ++i) r.run(1, { mpc::MidiEvent::noteOn(9, 60 + i, 100) });
         r.wait(250); r.run(2);
-        CHECK(r.fm.getInt(kNoteMap) == 3 && r.text(kStatus) == "Pads learned!", "after 16 pads Note Map switches to Learned");
+        CHECK(r.fm.getInt(kNoteMap) == 0 && r.text(kStatus) == "Pads learned! Saved on this MPC.", "after 16 pads they're learned and saved; Note Map stays AUTO");
+        { FILE* f = std::fopen("/tmp/mpcuser/Feed Me/Pad Notes.txt", "r"); char line[128] = {}; if (f) { std::fgets(line, sizeof line, f); std::fclose(f); }
+          std::printf("INFO  Pad Notes.txt: %s", line); CHECK(std::strncmp(line, "60 61 62", 8) == 0, "Pad Notes.txt holds the learned notes"); }
+        r.fm.setProgram(1); r.run(2);   // load another preset: the pads must not change
+        CHECK(r.fm.getInt(kNoteMap) == 0, "a preset keeps Note Map on AUTO");
         CHECK(r.run(6, { mpc::MidiEvent::noteOn(9, 60, 127) }) > 0.02f, "a learned pad plays its variation");
         r.run(400); r.wait(200);
         std::printf("INFO  last note: %s\n", r.text(kLastNote).c_str());
         CHECK(r.text(kLastNote).rfind("Pad 1 ", 0) == 0, "readout names the learned pad");
-        r.fm.set(kNoteMap, 0);
+        r.fm.set(kNoteMap, 1);   // MPC Pads (24..) for the rest of this run
         r.fm.set(kMode, 0); r.run(200);
 
         // One-Shot keygroup: load a WAV into Osc 2 and play it from the keys
@@ -193,12 +198,12 @@ int main()
 
         // CLEAR ALL while the loop and a pad are playing, with lots changed
         r.fm.set(kMpc, 1); r.run(2, { mpc::MidiEvent::noteOn(9, 24, 127) });
-        r.fm.set(kMode, 1); r.fm.set(kWarp, 0.1f); r.fm.set(kO2Wave, 5); r.fm.set(kNoteMap, 2); r.fm.set(kLoopTrig, 2);
+        r.fm.set(kMode, 1); r.fm.set(kWarp, 0.1f); r.fm.set(kO2Wave, 5); r.fm.set(kNoteMap, 3); r.fm.set(kLoopTrig, 2);
         r.fm.set(kEmpty, 1); for (int i = 0; i < 10; ++i) { r.run(2); r.wait(40); }
         CHECK(r.text(kStatus) == "All clear. Feed me.", "CLEAR ALL resets");
         CHECK(r.fm.getInt(kMode) == 0 && r.fm.getInt(kLoopTrig) == 0 && !r.fm.getBool(kMpc), "CLEAR ALL: Mode back to SYNTH, Loop Trigger KEY, MPC Mode off");
         CHECK(std::fabs(r.fm.get(kWarp) - 0.7f) < 1e-4f && r.fm.getInt(kO2Wave) == 1, "CLEAR ALL: knobs and oscillators back to their starting settings");
-        CHECK(r.fm.getInt(kNoteMap) == 2, "CLEAR ALL keeps the pad setup (Note Map)");
+        CHECK(r.fm.getInt(kNoteMap) == 3, "CLEAR ALL keeps the pad setup (Note Map)");
         CHECK(!r.fm.getBool(kEmpty), "CLEAR ALL button pops back up");
         r.run(300);   // let the last yum finish (it advances with audio, not wall time)
         CHECK(r.run(20) < 0.001f, "silent after EMPTY");
@@ -211,6 +216,11 @@ int main()
         r.run(4); r.wait(800); r.run(4); r.wait(200);
         CHECK(r.fm.getInt(kOrb) / kPhases == 4, "project reload refeeds 4 samples");
         CHECK(r.run(40) < 0.001f, "no yum on project reload");
+        r.fm.set(kNoteMap, 0); r.fm.set(kMpc, 1); r.run(2);   // a new session on this MPC: AUTO uses the learned pads
+        r.run(2, { mpc::MidiEvent::noteOn(9, 61, 100) }); r.wait(250);
+        std::printf("INFO  new session, note 61: %s\n", r.text(kLastNote).c_str());
+        CHECK(r.text(kLastNote).rfind("Pad 2 ", 0) == 0, "a new session remembers the learned pads (from the MPC, not the project)");
+        r.run(2, { mpc::MidiEvent::noteOff(9, 61) }); r.fm.set(kMpc, 0);
         r.fm.set(kO2Wave, 5); r.fm.set(kO1Lvl, 0); r.fm.set(kO3Lvl, 0);
         CHECK(r.run(20, { mpc::MidiEvent::noteOn(0, 60, 100) }) > 0.05f, "project reload brings the Osc 2 one-shot back");
     }

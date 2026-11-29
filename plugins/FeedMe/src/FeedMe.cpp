@@ -316,7 +316,7 @@ public:
         addParam(boolParam("preview", "Preview", false));
         addParam(intParam("bpm", "Preview BPM", 50, 200, 90));
         addParam(boolParam("mpc", "MPC Mode", false));
-        addParam(choiceParam("notemap", "Note Map", { "MPC Pads", "C1 Up", "Classic", "Learned" }, 0));
+        addParam(choiceParam("notemap", "Note Map", { "Auto", "MPC Pads", "C1 Up", "Classic" }, 0));
         ro(intParam("samplepos", "Sample Pos", 0, 1000, 0));
         addParam(choiceParam("mode", "Mode", { "Synth", "Mangle" }, 0));
         addParam(boolParam("mangle", "Mangle", false));
@@ -435,7 +435,7 @@ public:
                 const int pad = padForNote(n);
                 out = (pad >= 0 ? "Pad " + std::to_string(pad + 1) + "  \xC2\xB7  " : std::string("Not a pad  \xC2\xB7  ")) +
                       "note " + std::to_string(n) + " " + nm[n % 12] + std::to_string(n / 12 - 2) +
-                      "  (" + std::string(getInt(kNoteMap) == 0 ? "MPC Pads" : getInt(kNoteMap) == 1 ? "C1 Up" : getInt(kNoteMap) == 2 ? "Classic" : "Learned") + " map)";
+                      "  (" + std::string(getInt(kNoteMap) == 0 ? (learnedOk_.load() ? "Auto: learned" : "Auto: MPC Pads") : getInt(kNoteMap) == 1 ? "MPC Pads" : getInt(kNoteMap) == 2 ? "C1 Up" : "Classic") + " map)";
                 return true;
             }
             case kOneShotPos:
@@ -477,8 +477,7 @@ public:
         for (auto& p : fedPaths_) s += p + "\n";
         s += "seed=" + std::to_string(seed_.load()) + "\n";
         for (int k = 0; k < 3; ++k) if (!osPaths_[k].empty()) s += "os" + std::to_string(k + 1) + "=" + osPaths_[k] + "\n";
-        s += "pads=";
-        for (int i = 0; i < kPads; ++i) s += std::to_string(learned_[(size_t)i].load()) + (i + 1 < kPads ? "," : "\n");
+
         out.assign(s.begin(), s.end());
     }
     void loadExtraState(const uint8_t* data, size_t size) override
@@ -492,11 +491,6 @@ public:
             size_t b = s.find('\n', a); if (b == std::string::npos) b = s.size();
             std::string line = s.substr(a, b - a);
             if (line.compare(0, 5, "seed=") == 0) seed = (uint32_t)std::strtoul(line.c_str() + 5, nullptr, 10);
-            else if (line.compare(0, 5, "pads=") == 0)
-            {
-                const char* c = line.c_str() + 5;
-                for (int i = 0; i < kPads && *c; ++i) { char* e; learned_[(size_t)i].store((int)std::strtol(c, &e, 10)); c = (*e == ',') ? e + 1 : e; }
-            }
             else if (line.size() > 4 && line[0] == 'o' && line[1] == 's' && line[2] >= '1' && line[2] <= '3' && line[3] == '=')
                 osRestore[line[2] - '1'] = line.substr(4);
             else if (!line.empty()) paths.push_back(line);
@@ -614,16 +608,25 @@ private:
         std::vector<float> v; for (int i = 0; i < numParams(); ++i) v.push_back(param(i).def); return v;
     }
 
-    // Which pad (0..15) a note belongs to, or -1. MPC Pads: the notes a plugin track's pads send on the MPC
-    // (pad 1 = note 24 ... pad 16 = 39; seen on the Live II, 2026-11-29). C1 Up: 36..51. Classic: the MPC drum
-    // layout (37, 36, 42, 82 ...). Learned: whatever LEARN recorded on this MPC.
+    // Which pad (0..15) a note belongs to, or -1.
+    // Auto (default, and every preset): the pads LEARNed on this MPC (Feed Me/Pad Notes.txt), else MPC Pads.
+    //   The pad setup belongs to the MPC, not to a preset: presets set every parameter, so a per-preset map
+    //   changed the pads on each preset (Live II, 2026-11-29).
+    // MPC Pads: what a plugin track's pads sent on the Live II (pad 1 = note 24 ... 39). C1 Up: 36..51.
+    // Classic: the MPC drum layout (37, 36, 42, 82 ...).
     int padForNote(int note) const
     {
         switch (getInt(kNoteMap))
         {
-            case 1: return (note >= 36 && note < 36 + kPads) ? note - 36 : -1;
-            case 2: for (int i = 0; i < kPads; ++i) if (kClassicMap[i] == note) return i; return -1;
-            case 3: for (int i = 0; i < kPads; ++i) if (learned_[(size_t)i].load() == note) return i; return -1;
+            case 2: return (note >= 36 && note < 36 + kPads) ? note - 36 : -1;
+            case 3: for (int i = 0; i < kPads; ++i) if (kClassicMap[i] == note) return i; return -1;
+            case 0:
+                if (learnedOk_.load())
+                {
+                    for (int i = 0; i < kPads; ++i) if (learned_[(size_t)i].load() == note) return i;
+                    return -1;
+                }
+                [[fallthrough]];
             default: return (note >= 24 && note < 24 + kPads) ? note - 24 : -1;
         }
     }
@@ -1024,6 +1027,28 @@ private:
         say("All clear. Feed me.");
     }
 
+    // The learned pad notes live on the MPC (MPC User/Feed Me/Pad Notes.txt): one line, 16 numbers.
+    std::string padFile() const { return drive_ + "/Feed Me/Pad Notes.txt"; }
+    bool savePadNotes()
+    {
+        FILE* f = std::fopen(padFile().c_str(), "w");
+        if (!f) return false;
+        for (int i = 0; i < kPads; ++i) std::fprintf(f, "%d%s", learned_[(size_t)i].load(), i + 1 < kPads ? " " : "\n");
+        return std::fclose(f) == 0;
+    }
+    void loadPadNotes()
+    {
+        FILE* f = std::fopen(padFile().c_str(), "r");
+        if (!f) return;
+        int v[kPads]; int got = 0;
+        while (got < kPads && std::fscanf(f, "%d", &v[got]) == 1) ++got;
+        std::fclose(f);
+        if (got != kPads) return;
+        for (int i = 0; i < kPads; ++i) if (v[i] < 0 || v[i] > 127) return;
+        for (int i = 0; i < kPads; ++i) learned_[(size_t)i].store(v[i]);
+        learnedOk_.store(true);
+    }
+
     void clearOneShot(int k)
     {
         retire(oneShot_[k].exchange(nullptr, std::memory_order_acq_rel), nullptr);
@@ -1094,7 +1119,7 @@ private:
         bool ok = true;
         for (int i = 0; i < kPads && ok; ++i)
         {
-            char num[8]; std::snprintf(num, sizeof num, "%02d", i + 1);
+            char num[12]; std::snprintf(num, sizeof num, "%02d", i + 1);
             ok = writeWav(dir + "/" + name + " pad " + num + ".wav", vs->v[i]->l.data(), vs->v[i]->r.data(), vs->v[i]->n, sr);
         }
         say(ok ? "Saved 16 pads: Feed Me/Mangled" : "Couldn't save the pads.");
@@ -1121,6 +1146,7 @@ private:
         drive_ = drive;
         mkdir((drive + "/Feed Me").c_str(), 0775);
         mkdir((drive + "/Feed Me/One Shots").c_str(), 0775);
+        loadPadNotes();
         std::srand((unsigned)std::chrono::steady_clock::now().time_since_epoch().count());
         scanFiles();
         say(feedsPub_.load() ? "Yum. Feed me more." : "Feed me.");
@@ -1204,7 +1230,13 @@ private:
             // LEARN: prompt on the PADS page, then switch to the learned map
             if (learnReq_.exchange(false)) { say("LEARN: hit pads 1 to 16"); release(kLearn); }
             if (const int ls = learnStep_.load(); ls != shownLearn_) { shownLearn_ = ls; bump(kLastNote); }
-            if (learnDone_.exchange(false)) { setSelf(kNoteMap, 3.0f); say("Pads learned!"); bump(kLastNote); }
+            if (learnDone_.exchange(false))
+            {
+                learnedOk_.store(true);
+                if (getInt(kNoteMap) != 0) setSelf(kNoteMap, 0.0f);   // Auto uses what was just learned
+                say(savePadNotes() ? "Pads learned! Saved on this MPC." : "Pads learned (couldn't save them).");
+                bump(kLastNote);
+            }
 
             const auto now = std::chrono::steady_clock::now();
             if (now - lastScan > std::chrono::seconds(4)) { scanFiles(); lastScan = now; }
@@ -1286,7 +1318,7 @@ private:
     WarpParams lastVarWarp_ {}; float lastVarBpm_ = 0.f; bool varDirty_ = true;
     std::array<std::atomic<int>, kPads> learned_ {};
     std::atomic<int> learnStep_ { -1 };
-    std::atomic<bool> learnReq_ { false }, learnDone_ { false };
+    std::atomic<bool> learnReq_ { false }, learnDone_ { false }, learnedOk_ { false };
     int shownLearn_ = -1;
     std::atomic<uint32_t> padTap_ { 0 }, padLit_ { 0 };
     std::atomic<bool> posDirty_ { false }, dirty_ { true };

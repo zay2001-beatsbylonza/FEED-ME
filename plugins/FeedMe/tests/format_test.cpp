@@ -11,6 +11,7 @@ static int fails = 0;
 int main()
 {
     setenv("FEEDME_USER_DRIVE", "/tmp/mpcuser_fmt", 1);
+    std::remove("/tmp/mpcuser_fmt/Feed Me/Pad Notes.txt");
     FeedMe fm;
     fm.prepare(44100, 256); fm.reset();
     std::vector<float> L(256), R(256); float* outs[2] { L.data(), R.data() };

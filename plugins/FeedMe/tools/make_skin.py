@@ -37,7 +37,7 @@ BUTTONS = {"Feed Me": ("TAP TO", "FEED ME"), "Mutate": ("RE-CHOP", "MUTATE"), "C
            "Learn Pads": ("HIT PADS 1-16", "LEARN")}
 # Multi-choice switches: each option's name is printed on its segment, so you can see what's set.
 SEGMENTS = {"Mode": ["SYNTH", "MANGLE"], "Bars": ["1", "2", "4"], "Loop Trigger": ["KEY", "AUTO", "OFF"],
-            "Note Map": ["MPC", "C1", "CLASSIC", "LEARNED"]}
+            "Note Map": ["AUTO", "MPC", "C1", "CLASSIC"]}
 PADS = ["Pad %d" % i for i in range(1, 17)]
 PICKERS = [(0, "Sample", "Sample Pos"), (3, "One-Shot", "One-Shot Pos")]   # (tab, picker, readout)
 TABS = 6

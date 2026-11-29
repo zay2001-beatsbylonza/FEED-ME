@@ -5059,10 +5059,10 @@
    {
     "key": "Parameter 39",
     "value": [
+     "Auto",
      "MPC Pads",
      "C1 Up",
-     "Classic",
-     "Learned"
+     "Classic"
     ]
    },
    {
@@ -7666,7 +7666,7 @@
          },
          "type": "Text",
          "handleName": "Data",
-         "text": "MPC Pads"
+         "text": "Auto"
         }
        },
        "handle remapping": {
@@ -7704,7 +7704,7 @@
          },
          "type": "Text",
          "handleName": "Data",
-         "text": "C1 Up"
+         "text": "MPC Pads"
         }
        },
        "handle remapping": {
@@ -7742,7 +7742,7 @@
          },
          "type": "Text",
          "handleName": "Data",
-         "text": "Classic"
+         "text": "C1 Up"
         }
        },
        "handle remapping": {
@@ -7780,7 +7780,7 @@
          },
          "type": "Text",
          "handleName": "Data",
-         "text": "Learned"
+         "text": "Classic"
         }
        },
        "handle remapping": {
