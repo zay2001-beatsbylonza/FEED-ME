@@ -98,7 +98,7 @@ def feed_page():
         cx = tx + 10 + k * 22
         d.ellipse([cx, 140, cx + 10, 150], fill=HOT if k < 3 else (15, 51, 32, 255))
     d.text((tx + 124, 136), "SYS ONLINE", font=font(False, 15), fill=LCD)
-    d.text((tx + 3, 176), "Put WAVs in  MPC User › Feed Me  (or send with GPP Link)", font=font(False, 15), fill=(120, 170, 140, 255))
+    d.text((tx + 3, 176), "Put WAV, MP3, AIFF or FLAC in  MPC User › Feed Me  (or send with GPP Link)", font=font(False, 15), fill=(120, 170, 140, 255))
     sx, sy, sw, sh = STATUS
     d.rounded_rectangle([sx - 6, sy - 10, sx + sw, sy + sh + 10], 12, fill=(2, 11, 6, 255), outline=LINE, width=2)
     for yy in range(sy - 8, sy + sh + 8, 3):
@@ -116,7 +116,7 @@ def sounds_page():
     px, py = SLOT_X[0], ROW_Y[0]
     d.rounded_rectangle([px + 6, py + 6, px + SLOT_W + 320 - 6, py + SLOT_H - 6], 12, fill=(6, 30, 17, 255), outline=LINE, width=2)
     d.text((SLOT_X[0] + 8, ROW_Y[2] + 20), "ONE-SHOT KEYGROUPS", font=font(True, 30), fill=HOT)
-    d.text((SLOT_X[0] + 10, ROW_Y[2] + 66), "Load a WAV into an oscillator and play it across the keys.", font=font(False, 19), fill=DIM)
+    d.text((SLOT_X[0] + 10, ROW_Y[2] + 66), "Load a sound (WAV, MP3, AIFF, FLAC) into an oscillator, play it across the keys.", font=font(False, 19), fill=DIM)
     d.text((SLOT_X[0] + 10, ROW_Y[2] + 96), "Root = the note it was recorded at.  Loop = keep sounding while held.", font=font(False, 19), fill=DIM)
     d.text((SLOT_X[0] + 10, ROW_Y[2] + 126), "Put sounds in  MPC User \u203a Feed Me \u203a One Shots", font=font(False, 19), fill=(120, 170, 140, 255))
     return img

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT    (c) BeatsbyLonza
 //
 // Signal flow:
-//   fed samples (up to 5 WAVs) --> warp engine (worker thread) --> warped loop, exactly 1/2/4 bars
+//   fed samples (up to 5: WAV, AIFF, MP3, FLAC) --> warp engine (worker thread) --> warped loop, exactly 1/2/4 bars
 //   warped loop  --> played at the MPC's song position (stays in sync)            --> Loop Vol --+
 //   MIDI notes   --> 7 voices x 3 oscillators (saw/square/tri/sine/warp sample)
 //                     --> SVF low-pass --> ADSR                                    -------------+--> Master
@@ -14,7 +14,7 @@
 //   Loop Trigger: Key = the loop only sounds while a key/pad is held; Auto = follows the sequencer; Off = never
 //   each feed    --> the robot-elf "yum" (Content/yum.wav, pitched up, ring-modded) -----------+
 //
-// Feeding on the MPC: put WAV files in "Feed Me" on the internal drive (MPC User), or send them
+// Feeding on the MPC: put WAV, AIFF, MP3 or FLAC files in "Feed Me" on the internal drive (MPC User), or send them
 // with GPP Link (they land in "From Computer"). Pick one with the Sample knob and press FEED ME.
 // In MPC Mode an empty feed pad (1-5) also feeds the picked sample.
 //
@@ -29,6 +29,7 @@
 #include "dsp/svf.h"
 #include "dsp/adsr.h"
 #include "dsp/wav.h"
+#include "AudioFile.h"
 
 #include <algorithm>
 #include <array>
@@ -182,6 +183,11 @@ inline float polyBlep(float t, float dt)
     return 0.0f;
 }
 inline float softClip(float x) { x = mpc::clamp(x, -3.0f, 3.0f); return x * (27.0f + x * x) / (27.0f + 9.0f * x * x); }
+
+// A picker's value runs 0..999 whatever the number of files, and a knob turn moves it many steps at once.
+// Wrap it round the list so every value lands on a real file: 1, 2, 3, 4, 1, 2 ... (clamping to the last
+// file made a 4-file list show only "1 / 4" and "4 / 4" on the MPC, 2026-11-29, Live II and Key 37 Gen2).
+inline int pickIndex(int value, size_t count) { return count ? (int)((size_t)std::max(0, value) % count) : 0; }
 
 std::string lower(std::string s) { for (auto& c : s) c = (char)std::tolower((unsigned char)c); return s; }
 std::string baseName(const std::string& p) { auto k = p.find_last_of('/'); return k == std::string::npos ? p : p.substr(k + 1); }
@@ -367,15 +373,15 @@ public:
         {
             case kStatus: out = status_; return true;
             case kSample:
-                if (files_.empty()) out = "(put WAVs in MPC User/Feed Me)";
-                else out = fit(stem(files_[(size_t)std::min(i, (int)files_.size() - 1)]), 30);
+                if (files_.empty()) out = "(put audio in MPC User/Feed Me)";
+                else out = fit(stem(files_[(size_t)pickIndex(i, files_.size())]), 30);
                 return true;
             case kOneShot:
-                if (osFiles_.empty()) out = "(put WAVs in Feed Me/One Shots)";
-                else out = fit(stem(osFiles_[(size_t)std::min(i, (int)osFiles_.size() - 1)]), 30);
+                if (osFiles_.empty()) out = "(put audio in Feed Me/One Shots)";
+                else out = fit(stem(osFiles_[(size_t)pickIndex(i, osFiles_.size())]), 30);
                 return true;
             case kOneShotPos:
-                out = osFiles_.empty() ? "0 / 0" : std::to_string(std::min(getInt(kOneShot), (int)osFiles_.size() - 1) + 1) + " / " + std::to_string(osFiles_.size());
+                out = osFiles_.empty() ? "0 / 0" : std::to_string(pickIndex(getInt(kOneShot), osFiles_.size()) + 1) + " / " + std::to_string(osFiles_.size());
                 return true;
             case kOsRoot:
             {
@@ -384,7 +390,7 @@ public:
                 return true;
             }
             case kSamplePos:
-                out = files_.empty() ? "0 / 0" : std::to_string(std::min(getInt(kSample), (int)files_.size() - 1) + 1) + " / " + std::to_string(files_.size());
+                out = files_.empty() ? "0 / 0" : std::to_string(pickIndex(getInt(kSample), files_.size()) + 1) + " / " + std::to_string(files_.size());
                 return true;
             case kOrb: out = std::to_string(i / kPhases) + "/5"; return true;
             case kRingHz: out = std::to_string((int)std::lround(20 + plain * plain * 1200)) + " Hz"; return true;
@@ -811,7 +817,7 @@ private:
                 std::string n = e->d_name;
                 if (n.empty() || n[0] == '.') continue;
                 const std::string ln = lower(n);
-                if (ln.size() < 5 || ln.compare(ln.size() - 4, 4, ".wav") != 0) continue;
+                if (!audiofile::isSupported(ln)) continue;   // WAV, AIFF, MP3, FLAC
                 struct stat st; const std::string full = dir + "/" + n;
                 if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) found.push_back({ st.st_mtime, full });
             }
@@ -838,16 +844,16 @@ private:
         if (osChanged) osPosDirty_ = true;
     }
 
-    // Decode a WAV to the session rate (worker thread only). nullptr on failure.
+    // Decode WAV / AIFF / MP3 / FLAC to the session rate (worker thread only). nullptr on failure.
     Buf* decode(const std::string& path, double maxSeconds)
     {
-        ::dsp::WavData w;
-        if (!::dsp::loadWav(path, w) || w.numFrames() < 64) return nullptr;
-        const size_t inFrames = std::min(w.numFrames(), (size_t)(w.sampleRate * maxSeconds));
+        audiofile::Audio w;
+        if (!audiofile::load(path, maxSeconds, w) || w.frames < 64 || w.sampleRate < 1000.0) return nullptr;
+        const size_t inFrames = w.frames;
         const double ratio = w.sampleRate / sr_;
         const int outN = std::max(64, (int)(inFrames / ratio));
         Buf* b = new Buf; b->n = outN; b->l.resize((size_t)outN); b->r.resize((size_t)outN);
-        const auto& c0 = w.channels[0]; const auto& c1 = w.channels.size() > 1 ? w.channels[1] : w.channels[0];
+        const auto& c0 = w.left; const auto& c1 = w.right;
         for (int i = 0; i < outN; ++i)   // linear resample to the session rate
         {
             const double x = i * ratio; const size_t a = std::min((size_t)x, inFrames - 1), bb = std::min(a + 1, inFrames - 1);
@@ -882,20 +888,8 @@ private:
         const FeedSet* cur = feedsPub_.load();
         const int n = cur ? cur->count : 0;
         if (n >= kMaxFeeds) { say("I'm full. Hit EMPTY."); return false; }
-        ::dsp::WavData w;
-        if (!::dsp::loadWav(path, w) || w.numFrames() < 64) { say("Can't chew that file."); return false; }
-        const size_t inFrames = std::min(w.numFrames(), (size_t)(w.sampleRate * 30.0));
-        const double ratio = w.sampleRate / sr_;
-        const int outN = std::max(64, (int)(inFrames / ratio));
-        Buf* b = new Buf; b->n = outN; b->l.resize((size_t)outN); b->r.resize((size_t)outN);
-        const auto& c0 = w.channels[0]; const auto& c1 = w.channels.size() > 1 ? w.channels[1] : w.channels[0];
-        for (int i = 0; i < outN; ++i)   // linear resample to the session rate
-        {
-            const double x = i * ratio; const size_t a = std::min((size_t)x, inFrames - 1), bb = std::min(a + 1, inFrames - 1);
-            const float f = (float)(x - (double)a);
-            b->l[(size_t)i] = c0[a] * (1 - f) + c0[bb] * f;
-            b->r[(size_t)i] = c1[a] * (1 - f) + c1[bb] * f;
-        }
+        Buf* b = decode(path, 30.0);
+        if (!b) { say("Can't chew that file."); return false; }
         FeedSet* next = new FeedSet;
         if (cur) *next = *cur;
         next->b[n] = b; next->count = n + 1;
@@ -961,7 +955,7 @@ private:
     {
         std::lock_guard<std::mutex> lk(textMu_);
         if (files_.empty()) return {};
-        return files_[(size_t)std::min(getInt(kSample), (int)files_.size() - 1)];
+        return files_[(size_t)pickIndex(getInt(kSample), files_.size())];
     }
 
     void run()
@@ -1010,7 +1004,7 @@ private:
             if (feedReq_.exchange(false) || padFeedReq_.exchange(false))
             {
                 const std::string p = pickedPath();
-                if (p.empty()) say("Put WAVs in MPC User/Feed Me");
+                if (p.empty()) say("Put audio in MPC User/Feed Me");
                 else feedPath(p, true);
                 release(kFeed);
             }
@@ -1020,7 +1014,7 @@ private:
                 if (!feedsPub_.load())
                 {
                     const std::string p = pickedPath();
-                    if (p.empty()) say("Put WAVs in MPC User/Feed Me");
+                    if (p.empty()) say("Put audio in MPC User/Feed Me");
                     else feedPath(p, true);
                 }
                 if (feedsPub_.load())
@@ -1050,11 +1044,11 @@ private:
             if (auto lr = loadReq_.exchange(0))
             {
                 std::string p;
-                { std::lock_guard<std::mutex> lk(textMu_); if (!osFiles_.empty()) p = osFiles_[(size_t)std::min(getInt(kOneShot), (int)osFiles_.size() - 1)]; }
+                { std::lock_guard<std::mutex> lk(textMu_); if (!osFiles_.empty()) p = osFiles_[(size_t)pickIndex(getInt(kOneShot), osFiles_.size())]; }
                 for (int k = 0; k < 3; ++k)
                     if (lr & (1u << k))
                     {
-                        if (p.empty()) say("Put WAVs in Feed Me/One Shots");
+                        if (p.empty()) say("Put audio in Feed Me/One Shots");
                         else loadOneShot(k, p, true);
                         release(kLoadO1 + k);
                     }

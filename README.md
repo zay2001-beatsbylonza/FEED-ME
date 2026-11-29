@@ -2,7 +2,7 @@
 
 ![FEED ME on the MPC](docs/feed-page.png)
 
-A 7-voice, 3-oscillator warp synth that runs right on your MPC. Feed it up to 5 samples and it chops them into an unrecognizable loop that stays locked to the MPC's tempo. By BeatsbyLonza.
+A 7-voice, 3-oscillator warp synth that runs right on your MPC. Feed it up to 5 samples (WAV, AIFF, MP3, FLAC) and it chops them into an unrecognizable loop that stays locked to the MPC's tempo. By BeatsbyLonza.
 
 The paid desktop version (AU/VST3 for your DAW) is sold separately. This MPC version is free.
 
@@ -26,11 +26,15 @@ The paid desktop version (AU/VST3 for your DAW) is sold separately. This MPC ver
 - **Saves with your project:** the knobs, the fed samples (as file paths) and the exact chop. They come back, without a yum, when the project opens.
 
 ## Feeding it samples
-FEED ME reads **WAV** files from two folders on the internal drive (**MPC User**):
+FEED ME reads **WAV, AIFF, MP3 and FLAC** files (any bit depth or sample rate) from these folders on the internal drive (**MPC User**):
 - `Feed Me/` (created the first time FEED ME runs). Put your WAVs here.
 - `From Computer/`: anything you send from the Mac with **GPP Link** shows up too.
 
-Up to 30 seconds of each file is used.
+One-shots for the SOUNDS page go in `Feed Me/One Shots/` (listed first). Up to 30 seconds of each fed file is used (60 s for one-shots).
+
+**MP4 / M4A (AAC) files aren't supported**: there's no AAC decoder with a licence that fits a free MIT plugin. Convert them to WAV first. On a Mac, in Terminal: `afconvert -f WAVE -d LEI16 song.m4a song.wav`.
+
+The **Sample** and **One-Shot** pickers wrap around: keep turning and they go 1, 2, 3 … last, then back to 1.
 
 ## Download
 Get **`FEED-ME-<version>-mpc-sdk.zip`** from the [Releases](../../releases) page. It's **one file for every MPC**, Gen 1 and Gen 2: the **BeatsbyLonza - VST - FEED ME** folder inside holds both builds, and the MPC picks the right one.
@@ -67,6 +71,6 @@ From `plugins/FeedMe`, after changing parameter names or `ui.json`, rebuild `ski
 Replace the old `BeatsbyLonza - VST - FEED ME` folder in VST2 Plugins with the new one and restart the MPC. Old projects open fine (new settings get their defaults).
 
 ## Licence
-MIT (see LICENSE). Built on Akai's MPC Plugin SDK (MIT).
+MIT (see LICENSE). Built on Akai's MPC Plugin SDK (MIT). Audio decoding by dr_libs (dr_wav, dr_mp3, dr_flac; public domain / MIT-0), in `src/third_party/`.
 
 Made by BeatsbyLonza. Also from BeatsbyLonza: [GPP Link](https://github.com/zay2001-beatsbylonza/GPP-Link), to send beats between your MPC and your computer (and its WAVs show up in FEED ME's sample list).
