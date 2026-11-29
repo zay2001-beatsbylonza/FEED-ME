@@ -189,12 +189,17 @@ int main()
         r.fm.set(kFeed, 1); r.run(2); r.wait(400); r.run(2);
         CHECK(r.text(kStatus) == "Yum. ...I'm stuffed.", "fifth feed: stuffed");
         r.fm.set(kFeed, 1); r.run(2); r.wait(400); r.run(2);
-        CHECK(r.text(kStatus) == "I'm full. Hit EMPTY.", "sixth feed refused");
+        CHECK(r.text(kStatus) == "I'm full. Hit CLEAR ALL.", "sixth feed refused");
 
-        // EMPTY while the loop and a pad are playing
+        // CLEAR ALL while the loop and a pad are playing, with lots changed
         r.fm.set(kMpc, 1); r.run(2, { mpc::MidiEvent::noteOn(9, 24, 127) });
+        r.fm.set(kMode, 1); r.fm.set(kWarp, 0.1f); r.fm.set(kO2Wave, 5); r.fm.set(kNoteMap, 2); r.fm.set(kLoopTrig, 2);
         r.fm.set(kEmpty, 1); for (int i = 0; i < 10; ++i) { r.run(2); r.wait(40); }
-        CHECK(r.text(kStatus) == "Feed me.", "EMPTY resets");
+        CHECK(r.text(kStatus) == "All clear. Feed me.", "CLEAR ALL resets");
+        CHECK(r.fm.getInt(kMode) == 0 && r.fm.getInt(kLoopTrig) == 0 && !r.fm.getBool(kMpc), "CLEAR ALL: Mode back to SYNTH, Loop Trigger KEY, MPC Mode off");
+        CHECK(std::fabs(r.fm.get(kWarp) - 0.7f) < 1e-4f && r.fm.getInt(kO2Wave) == 1, "CLEAR ALL: knobs and oscillators back to their starting settings");
+        CHECK(r.fm.getInt(kNoteMap) == 2, "CLEAR ALL keeps the pad setup (Note Map)");
+        CHECK(!r.fm.getBool(kEmpty), "CLEAR ALL button pops back up");
         r.run(300);   // let the last yum finish (it advances with audio, not wall time)
         CHECK(r.run(20) < 0.001f, "silent after EMPTY");
         r.wait(200);

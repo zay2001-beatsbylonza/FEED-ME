@@ -41,7 +41,7 @@
           "widget": "switch"
         },
         {
-          "param": "Empty",
+          "param": "Clear All",
           "widget": "switch"
         }
       ]

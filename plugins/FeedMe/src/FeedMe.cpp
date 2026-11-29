@@ -273,7 +273,7 @@ public:
         ro(intParam("status", "Status", 0, 1000, 0));
         addParam(intParam("sample", "Sample", 0, 999, kPickCentre));
         addParam(boolParam("feed", "Feed Me", false));
-        addParam(boolParam("empty", "Empty", false));
+        addParam(boolParam("empty", "Clear All", false));   // id stays "empty" (saved projects)
         addParam(boolParam("mutate", "Mutate", false));
         ro(intParam("orb", "Orb", 0, kOrbFrames - 1, 0));
         addParam(floatParam("master", "Master", 0.f, 1.f, 0.7f, "", 2));
@@ -1006,6 +1006,24 @@ private:
             say("Osc " + std::to_string(k + 1) + ": " + fit(stem(path), 22));
         }
     }
+    // CLEAR ALL: empty the belly, drop the loop, the 16 variations and the one-shots, and put every knob and
+    // switch back to its default. The pad setup (Note Map and learned pads) is kept so nothing needs re-learning.
+    void clearAll()
+    {
+        emptyBelly();
+        for (int k = 0; k < 3; ++k) clearOneShot(k);
+        static const int keep[] = { kStatus, kSample, kOrb, kSamplePos, kNoteMap, kLearn, kLastNote, kOneShot, kOneShotPos };
+        for (int i = 0; i < numParams(); ++i)
+        {
+            if (std::find(std::begin(keep), std::end(keep), i) != std::end(keep)) continue;
+            if (i >= kPad1 && i < kPad1 + kPads) continue;
+            if (std::fabs(get(i) - param(i).def) > 1.0e-6f) setSelf(i, param(i).def);
+        }
+        seed_ = (uint32_t)std::rand() * 2654435761u + 1u;
+        dirty_ = true;
+        say("All clear. Feed me.");
+    }
+
     void clearOneShot(int k)
     {
         retire(oneShot_[k].exchange(nullptr, std::memory_order_acq_rel), nullptr);
@@ -1017,7 +1035,7 @@ private:
     {
         const FeedSet* cur = feedsPub_.load();
         const int n = cur ? cur->count : 0;
-        if (n >= kMaxFeeds) { say("I'm full. Hit EMPTY."); return false; }
+        if (n >= kMaxFeeds) { say("I'm full. Hit CLEAR ALL."); return false; }
         Buf* b = decode(path, 30.0);
         if (!b) { say("Can't chew that file."); return false; }
         FeedSet* next = new FeedSet;
@@ -1139,7 +1157,7 @@ private:
                 else feedPath(p, true);
                 release(kFeed);
             }
-            if (emptyReq_.exchange(false)) { emptyBelly(); say("Feed me."); release(kEmpty); }
+            if (emptyReq_.exchange(false)) { clearAll(); release(kEmpty); }
             if (mangleReq_.exchange(false))
             {
                 if (!feedsPub_.load())

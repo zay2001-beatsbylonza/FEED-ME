@@ -16,7 +16,7 @@ The paid desktop version (AU/VST3 for your DAW) is sold separately. This MPC ver
 ## What it does
 - **FEED page:** the feed circle grows and spins faster with every sample it eats (5 max), and says your robot-elf "Yum. Feed me more."
   - **Sample:** turn it to pick a WAV (newest first, shown as "3 / 12").
-  - **FEED ME:** feeds the picked sample. **MUTATE** re-chops the loop a new way. **EMPTY** starts over.
+  - **FEED ME:** feeds the picked sample. **MUTATE** re-chops the loop a new way. **CLEAR ALL** starts over: empties the circle, drops the loop, the 16 variations and the one-shots, and puts every knob and switch back to its starting setting (your pad setup is kept).
   - **MPC Mode**, **Note Map** and **Bars** (1, 2 or 4) are here too.
 - **OSC page:** 3 oscillators per voice (Saw, Square, Tri, Sine, or **Warp**, which plays your warped sample from the keys), octave, detune and level, plus Master, Loop Vol and a **Preview** switch with its own BPM for when the sequencer is stopped.
 - **WARP page:** Amount, Chop (1/32 to 1/4), Reverse, Stutter, Pitch, Ring, Ring Hz, Crush, Drive. Turning them re-chops the loop live, still on the grid.

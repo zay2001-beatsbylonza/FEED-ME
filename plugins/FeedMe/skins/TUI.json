@@ -2214,7 +2214,7 @@
      }
     },
     {
-     "key": "bigButton_empty",
+     "key": "bigButton_clear_all",
      "value": {
       "version": 2,
       "actions": [
@@ -2284,8 +2284,8 @@
          "type": "Button",
          "data": {
           "version": 2,
-          "onImage": "btn_empty_on.png",
-          "offImage": "btn_empty_off.png",
+          "onImage": "btn_clear_all_on.png",
+          "offImage": "btn_clear_all_off.png",
           "buttonId": 1,
           "numButtonsInGroup": 1,
           "handleName": "Data",
@@ -5630,8 +5630,8 @@
        "version": 2,
        "componentData": {
         "version": 1,
-        "name": "Empty",
-        "type": "bigButton_empty",
+        "name": "Clear All",
+        "type": "bigButton_clear_all",
         "data": {
          "version": 1,
          "handleName": "Data"

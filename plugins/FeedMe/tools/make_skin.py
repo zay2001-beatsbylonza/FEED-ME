@@ -31,7 +31,7 @@ ORB = 300                            # orb frame size
 ORB_POS = (PORT[0] + (PORT[2] - ORB) // 2, PORT[1] + 11)
 STATUS = (650, 236, 600, 52)
 SIZES, PHASES = 6, 8   # 48 frames x 300 px = 14400 px (MPC image limit 16384 px)
-BUTTONS = {"Feed Me": ("TAP TO", "FEED ME"), "Mutate": ("RE-CHOP", "MUTATE"), "Empty": ("RESET", "EMPTY"),
+BUTTONS = {"Feed Me": ("TAP TO", "FEED ME"), "Mutate": ("RE-CHOP", "MUTATE"), "Clear All": ("START OVER", "CLEAR ALL"),
            "Mangle": ("SAMPLE", "MANGLE"), "Save Chops": ("16 WAVS", "SAVE CHOPS"),
            "Load Osc 1": ("LOAD TO", "OSC 1"), "Load Osc 2": ("LOAD TO", "OSC 2"), "Load Osc 3": ("LOAD TO", "OSC 3"),
            "Learn Pads": ("HIT PADS 1-16", "LEARN")}
