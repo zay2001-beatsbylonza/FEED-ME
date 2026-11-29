@@ -29,15 +29,15 @@ ROW_Y = [45, 196, 346, 497]
 PORT = (24, 12, 600, 322)            # the intake-port window (feed circle)
 ORB = 300                            # orb frame size
 ORB_POS = (PORT[0] + (PORT[2] - ORB) // 2, PORT[1] + 11)
-STATUS = (650, 236, 600, 52)
+STATUS = (650, 134, 600, 46)
 SIZES, PHASES = 6, 8   # 48 frames x 300 px = 14400 px (MPC image limit 16384 px)
 BUTTONS = {"Feed Me": ("TAP TO", "FEED ME"), "Mutate": ("RE-CHOP", "MUTATE"), "Clear All": ("START OVER", "CLEAR ALL"),
            "Mangle": ("SAMPLE", "MANGLE"), "Save Chops": ("16 WAVS", "SAVE CHOPS"),
            "Load Osc 1": ("LOAD TO", "OSC 1"), "Load Osc 2": ("LOAD TO", "OSC 2"), "Load Osc 3": ("LOAD TO", "OSC 3"),
-           "Learn Pads": ("HIT PADS 1-16", "LEARN")}
+           "Learn Pads": ("HIT PADS 1-16", "LEARN"), "Loop Play": ("HANDS-FREE", "LOOP PLAY")}
 # Multi-choice switches: each option's name is printed on its segment, so you can see what's set.
 SEGMENTS = {"Mode": ["SYNTH", "MANGLE"], "Bars": ["1", "2", "4"], "Loop Trigger": ["KEY", "AUTO", "OFF"],
-            "Note Map": ["AUTO", "MPC", "C1", "CLASSIC"]}
+            "Note Map": ["AUTO", "MPC", "C1", "CLASSIC"], "Loop Source": ["ORIGINAL", "WARPED"]}
 PADS = ["Pad %d" % i for i in range(1, 17)]
 PICKERS = [(0, "Sample", "Sample Pos"), (3, "One-Shot", "One-Shot Pos")]   # (tab, picker, readout)
 TABS = 6
@@ -98,11 +98,6 @@ def feed_page():
     tx = 650
     d.text((tx, 22), "FEED ME", font=font(True, 64), fill=HOT)
     d.text((tx + 3, 100), "7-VOICE WARP SYNTH  ·  BEATSBYLONZA", font=font(False, 17), fill=DIM)
-    for k in range(5):
-        cx = tx + 10 + k * 22
-        d.ellipse([cx, 140, cx + 10, 150], fill=HOT if k < 3 else (15, 51, 32, 255))
-    d.text((tx + 124, 136), "SYS ONLINE", font=font(False, 15), fill=LCD)
-    d.text((tx + 3, 176), "Put WAV, MP3, AIFF or FLAC in  MPC User › Feed Me  (or send with GPP Link)", font=font(False, 15), fill=(120, 170, 140, 255))
     sx, sy, sw, sh = STATUS
     d.rounded_rectangle([sx - 6, sy - 10, sx + sw, sy + sh + 10], 12, fill=(2, 11, 6, 255), outline=LINE, width=2)
     for yy in range(sy - 8, sy + sh + 8, 3):

@@ -11,6 +11,8 @@
 //   Mangle mode  --> the warped sample cut into 16 chops on the pads; other keys play the last
 //                    chop melodically; SAVE CHOPS writes them as WAVs for a drum program -------+
 //   One-Shot     --> any oscillator can play a loaded WAV across the keys (a mini keygroup, Root knob)
+//   LOOP PLAY    --> hands-free (no key, no sequencer): the whole last-fed file (Original) or the warped
+//                    loop (Warped), for resampling on the MPC's Sampler screen
 //   Loop Trigger: Key = the loop only sounds while a key/pad is held; Auto = follows the sequencer; Off = never
 //   each feed    --> the robot-elf "yum" (Content/yum.wav, pitched up, ring-modded) -----------+
 //
@@ -87,6 +89,8 @@ enum P
     kOneShotPos,   // readout: "3 / 40"
     kLastNote,     // readout on the PADS page: the last pad / note received
     kLearn,        // button: LEARN the MPC's pad notes (hit pads 1-16 once)
+    kLoopPlay,     // latch: play hands-free (for resampling on the MPC's Sampler screen)
+    kLoopSrc,      // what LOOP PLAY plays: Original (the whole last-fed file, up to 4 min) / Warped (the loop)
     kNumParams
 };
 
@@ -333,6 +337,8 @@ public:
         ro(intParam("oneshotpos", "One-Shot Pos", 0, 1000, 0));
         ro(intParam("lastnote", "Last Note", 0, 1000, 0));
         addParam(boolParam("learn", "Learn Pads", false));
+        addParam(boolParam("loopplay", "Loop Play", false));
+        addParam(choiceParam("loopsrc", "Loop Source", { "Original", "Warped" }, 0));
 
         addProgram("Feed Me", defaults());
         auto v = defaults(); v[kWarp] = 1.0f; v[kRing] = 0.8f; v[kCrush] = 0.7f; v[kChop] = 0; addProgram("Mangled", v);
@@ -365,6 +371,7 @@ public:
         }
         delete warpPub_.exchange(nullptr);
         if (const VarSet* vs = varsPub_.exchange(nullptr)) { for (auto* x : vs->v) delete x; delete vs; }
+        delete origPub_.exchange(nullptr);
         for (auto& o : oneShot_) delete o.exchange(nullptr);
         for (auto& r : retired_) r.del();
     }
@@ -525,6 +532,13 @@ public:
                 if (!ok) { v.env.reset(); v.src = nullptr; }
             }
         aVars_ = vs;
+        // LOOP PLAY: hands-free, needs no key or sequencer; restarts from the top each time it's switched on
+        lpOn_ = getBool(kLoopPlay);
+        lpOrig_ = getInt(kLoopSrc) == 0;
+        aOrig_ = origPub_.load(std::memory_order_acquire);
+        if (lpOn_ && !lpWasOn_) { lpPos_ = 0; lpPpq_ = 0.0; }
+        lpWasOn_ = lpOn_;
+        if (aOrig_ && lpPos_ >= aOrig_->n) lpPos_ = 0;
         aFeeds_ = fs; aWarp_ = wb;
         for (int k = 0; k < 3; ++k) aOs_[k] = oneShot_[k].load(std::memory_order_acquire);
         osLoop_ = getBool(kOsLoop); osRoot_ = getInt(kOsRoot);
@@ -761,7 +775,24 @@ private:
         for (int i = start; i < start + num; ++i)
         {
             float l = 0.f, r = 0.f;
-            loopG_ += ((loopOn ? 1.0f : 0.0f) - loopG_) * gStep;   // ~5 ms fade in/out
+            lpG_ += ((lpOn_ ? 1.0f : 0.0f) - lpG_) * gStep;
+            if (lpG_ > 1.0e-4f)
+            {
+                const float g = loopVol * lpG_;
+                if (lpOrig_ && aOrig_)   // the whole sample, untouched, at its own speed
+                {
+                    l += aOrig_->l[(size_t)lpPos_] * g; r += aOrig_->r[(size_t)lpPos_] * g;
+                    if (++lpPos_ >= aOrig_->n) lpPos_ = 0;
+                }
+                else if (!lpOrig_ && wlen > 0)   // the warped loop, in time with the tempo
+                {
+                    double ph = std::fmod(lpPpq_, beats) / beats; if (ph < 0) ph += 1.0;
+                    const int idx = mpc::clamp((int)(ph * wlen), 0, wlen - 1);
+                    l += wb->l[(size_t)idx] * g; r += wb->r[(size_t)idx] * g;
+                    lpPpq_ += ppqPerSample;
+                }
+            }
+            loopG_ += ((loopOn && !lpOn_ ? 1.0f : 0.0f) - loopG_) * gStep;   // ~5 ms fade in/out
             if (wlen > 0 && loopG_ > 1.0e-4f)
             {
                 double ph = std::fmod(ppqStart + (i - start) * ppqPerSample, beats) / beats;
@@ -1084,6 +1115,8 @@ private:
         if (old) for (int k = 0; k < old->count; ++k) retire(old->b[k], nullptr);
         retire(warpPub_.exchange(nullptr, std::memory_order_acq_rel), old);
         retire(nullptr, nullptr, varsPub_.exchange(nullptr, std::memory_order_acq_rel));
+        retire(origPub_.exchange(nullptr, std::memory_order_acq_rel), nullptr);
+        origPath_.clear();
         { std::lock_guard<std::mutex> lk(textMu_); fedPaths_.clear(); }
     }
 
@@ -1210,6 +1243,28 @@ private:
             }
             if (saveReq_.exchange(false)) { saveChops(); release(kSaveChops); }
             if (needMangle_.exchange(false)) say("Feed me, then press MANGLE.");
+            if (getBool(kLoopPlay))
+            {
+                std::string last;
+                { std::lock_guard<std::mutex> lk(textMu_); if (!fedPaths_.empty()) last = fedPaths_.back(); }
+                if (last.empty()) { setSelf(kLoopPlay, 0.0f); say("Feed me first, then LOOP PLAY."); }
+                else if (getInt(kLoopSrc) == 0 && last != origPath_)
+                {
+                    origPath_ = last;
+                    Buf* b = decode(last, 240.0);   // the whole file, up to 4 minutes
+                    retire(origPub_.exchange(b, std::memory_order_acq_rel), nullptr);
+                    if (b)
+                    {
+                        const int sec = (int)std::lround(b->n / sr_);
+                        char t[16]; std::snprintf(t, sizeof t, "%d:%02d", sec / 60, sec % 60);
+                        say("Looping " + fit(stem(last), 22) + " (" + t + ")");
+                    }
+                    else say("Can't loop that file.");
+                }
+                else if (getInt(kLoopSrc) == 1 && !lpSaidWarped_) { lpSaidWarped_ = true; say("Looping the warped loop."); }
+                if (getInt(kLoopSrc) == 0) lpSaidWarped_ = false;
+            }
+            else lpSaidWarped_ = false;
             if (mutateReq_.exchange(false))
             {
                 if (!feedsPub_.load()) say("Feed me first.");
@@ -1281,7 +1336,10 @@ private:
     int lastVar_ = 0, heldCount_ = 0;
     const VarSet* aVars_ = nullptr;
     bool held_[128] {};
-    float loopG_ = 0.0f;
+    float loopG_ = 0.0f, lpG_ = 0.0f;
+    bool lpOn_ = false, lpOrig_ = true, lpWasOn_ = false;
+    int lpPos_ = 0; double lpPpq_ = 0.0;
+    const Buf* aOrig_ = nullptr;
     double freePpq_ = 0.0;
     uint64_t voiceAge_ = 0;
     int wave_[3] {}, oct_[3] {}; float det_[3] {}, lvl_[3] {};
@@ -1315,6 +1373,8 @@ private:
     std::atomic<bool> feedReq_ { false }, emptyReq_ { false }, mutateReq_ { false }, padFeedReq_ { false };
     std::atomic<bool> mangleReq_ { false }, saveReq_ { false }, needMangle_ { false };
     std::atomic<const VarSet*> varsPub_ { nullptr };
+    std::atomic<const Buf*> origPub_ { nullptr };   // LOOP PLAY Original: the whole last-fed file
+    std::string origPath_; bool lpSaidWarped_ = false;
     WarpParams lastVarWarp_ {}; float lastVarBpm_ = 0.f; bool varDirty_ = true;
     std::array<std::atomic<int>, kPads> learned_ {};
     std::atomic<int> learnStep_ { -1 };

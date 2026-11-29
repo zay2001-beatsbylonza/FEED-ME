@@ -13,8 +13,14 @@
         "empty",
         "empty",
         "empty",
-        "empty",
-        "empty",
+        {
+          "param": "Loop Play",
+          "widget": "switch"
+        },
+        {
+          "param": "Loop Source",
+          "widget": "switch"
+        },
         {
           "param": "Sample",
           "widget": "slider"

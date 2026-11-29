@@ -31,6 +31,8 @@ struct Rig
         return pk;
     }
     void parameterTap(int i) { fm.parameterChanged(i, 1.0f); }
+    // wait (running audio) until the status says `want`, up to 5 s: the worker's speed varies (sanitizers, load)
+    void waitFor(const std::string& want) { for (int i = 0; i < 100 && text(kStatus) != want; ++i) { run(1); wait(50); } }
     void wait(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
     std::string text(int i) { std::string s; fm.formatValue(i, fm.get(i), s); return s; }
 };
@@ -114,7 +116,7 @@ int main()
 
         // Sample Mangle mode: MANGLE -> 16 variations on the pads (one-shots through the oscillators), keys play the last one
         r.playing = false; r.fm.set(kMpc, 0); r.run(200);
-        r.fm.set(kMangle, 1); r.run(4); r.wait(400); r.run(4);
+        r.fm.set(kMangle, 1); r.run(4); r.waitFor("Mangled! 16 variations on the pads."); r.run(4);
         CHECK(r.fm.getInt(kMode) == 1 && r.text(kStatus) == "Mangled! 16 variations on the pads.", "MANGLE switches to Mangle mode");
         CHECK(r.fm.getInt(kO1Wave) == 4 || r.fm.getInt(kO2Wave) == 4 || r.fm.getInt(kO3Wave) == 4, "an oscillator plays the variations");
         r.run(20);
@@ -199,7 +201,7 @@ int main()
         // CLEAR ALL while the loop and a pad are playing, with lots changed
         r.fm.set(kMpc, 1); r.run(2, { mpc::MidiEvent::noteOn(9, 24, 127) });
         r.fm.set(kMode, 1); r.fm.set(kWarp, 0.1f); r.fm.set(kO2Wave, 5); r.fm.set(kNoteMap, 3); r.fm.set(kLoopTrig, 2);
-        r.fm.set(kEmpty, 1); for (int i = 0; i < 10; ++i) { r.run(2); r.wait(40); }
+        r.fm.set(kEmpty, 1); r.run(2); r.waitFor("All clear. Feed me."); r.run(2);
         CHECK(r.text(kStatus) == "All clear. Feed me.", "CLEAR ALL resets");
         CHECK(r.fm.getInt(kMode) == 0 && r.fm.getInt(kLoopTrig) == 0 && !r.fm.getBool(kMpc), "CLEAR ALL: Mode back to SYNTH, Loop Trigger KEY, MPC Mode off");
         CHECK(std::fabs(r.fm.get(kWarp) - 0.7f) < 1e-4f && r.fm.getInt(kO2Wave) == 1, "CLEAR ALL: knobs and oscillators back to their starting settings");
