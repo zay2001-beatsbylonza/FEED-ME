@@ -268,6 +268,9 @@ def main():
         tabs[0][0:0] = feed
         for ti, t in enumerate(tabs[1:], 1):
             t[0:0] = [image_entry("console", "sounds_bg.png" if ti == 3 else "console_bg.png", 0, 0, W0, H0)]
+        # PADS page: which pad / note just came in (helps match the MPC's pad notes to the Note Map)
+        tabs[1].append(label("lastnote", "Value", 40, 12, 1200, 30,
+                             text_style(20, "ff5fd08f", "left verticallyCentred"), index["Last Note"]))
 
         # --- the sample picker: name, big pick, "3 / 12"; a value-only knob on top takes turns and drags ---
         actions = [a for a in slider_def["actions"] if a.get("handler") != "Show Overlay"]

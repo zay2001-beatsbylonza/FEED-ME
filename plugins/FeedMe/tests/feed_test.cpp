@@ -53,7 +53,7 @@ int main()
         r.wait(300);
         CHECK(r.fm.getInt(kOrb) / kPhases == 1, "feed circle grew to size 1");
 
-        r.fm.set(kSample, 1); r.fm.set(kFeed, 1); r.run(2); r.wait(400); r.run(2);
+        r.fm.set(kSample, r.fm.get(kSample) + 10.0f); r.fm.set(kFeed, 1); r.run(2); r.wait(400); r.run(2);
         r.fm.set(kFeed, 1); r.run(2); r.wait(400); r.run(2);   // same file twice is allowed
         r.wait(200);
         CHECK(r.fm.getInt(kOrb) / kPhases == 3, "three feeds -> size 3");
@@ -142,7 +142,7 @@ int main()
         r.fm.set(kMode, 0); r.run(200);
 
         // One-Shot keygroup: load a WAV into Osc 2 and play it from the keys
-        r.fm.set(kOneShot, 0);
+        // the one-shot picker starts on the first file
         std::printf("INFO  one-shot picker: %s (%s), root %s\n", r.text(kOneShot).c_str(), r.text(kOneShotPos).c_str(), r.text(kOsRoot).c_str());
         CHECK(r.text(kOneShot) == "keys C3" && r.text(kOsRoot) == "C3", "one-shot picker lists Feed Me/One Shots first; root shows C3");
         r.fm.set(kLoadO2, 1); r.run(2); r.wait(400); r.run(2);

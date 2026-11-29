@@ -85,6 +85,7 @@ enum P
     kOsLoop,       // One-shots loop while a key is held (for pads/strings)
     kOsRoot,       // the note the one-shot was recorded at (plays at original pitch)
     kOneShotPos,   // readout: "3 / 40"
+    kLastNote,     // readout on the PADS page: the last pad / note received
     kNumParams
 };
 
@@ -187,7 +188,13 @@ inline float softClip(float x) { x = mpc::clamp(x, -3.0f, 3.0f); return x * (27.
 // A picker's value runs 0..999 whatever the number of files, and a knob turn moves it many steps at once.
 // Wrap it round the list so every value lands on a real file: 1, 2, 3, 4, 1, 2 ... (clamping to the last
 // file made a 4-file list show only "1 / 4" and "4 / 4" on the MPC, 2026-11-29, Live II and Key 37 Gen2).
-inline int pickIndex(int value, size_t count) { return count ? (int)((size_t)std::max(0, value) % count) : 0; }
+inline int pickIndex(int value, size_t count) { if (!count) return 0; const int n = (int)count; return ((value % n) + n) % n; }
+
+// The MPC moves a 0..999 knob about 10 steps per click, so an absolute picker skips files (2026-11-29,
+// Live II and Key 37 Gen2: a 5-file list only reached 1 and 5). The pickers are endless encoders instead:
+// any move up is one file forward, any move down one file back, and the worker puts the knob back in the
+// middle (kPickCentre) so it never runs out of travel.
+constexpr int kPickCentre = 500;
 
 std::string lower(std::string s) { for (auto& c : s) c = (char)std::tolower((unsigned char)c); return s; }
 std::string baseName(const std::string& p) { auto k = p.find_last_of('/'); return k == std::string::npos ? p : p.substr(k + 1); }
@@ -230,7 +237,7 @@ public:
         using namespace mpc;
         auto ro = [this](Param p) { p.automatable = false; addParam(p); };
         ro(intParam("status", "Status", 0, 1000, 0));
-        addParam(intParam("sample", "Sample", 0, 999, 0));
+        addParam(intParam("sample", "Sample", 0, 999, kPickCentre));
         addParam(boolParam("feed", "Feed Me", false));
         addParam(boolParam("empty", "Empty", false));
         addParam(boolParam("mutate", "Mutate", false));
@@ -283,13 +290,14 @@ public:
         addParam(choiceParam("looptrig", "Loop Trigger", { "Key", "Auto", "Off" }, 0));
         for (int i = 1; i <= kPads; ++i) { padIds_.push_back("pad" + std::to_string(i)); padNames_.push_back("Pad " + std::to_string(i)); }
         for (int i = 0; i < kPads; ++i) ro(boolParam(padIds_[(size_t)i].c_str(), padNames_[(size_t)i].c_str(), false));
-        addParam(intParam("oneshot", "One-Shot", 0, 999, 0));
+        addParam(intParam("oneshot", "One-Shot", 0, 999, kPickCentre));
         addParam(boolParam("load1", "Load Osc 1", false));
         addParam(boolParam("load2", "Load Osc 2", false));
         addParam(boolParam("load3", "Load Osc 3", false));
         addParam(boolParam("osloop", "Loop", false));
         addParam(intParam("osroot", "Root", 24, 96, 60));
         ro(intParam("oneshotpos", "One-Shot Pos", 0, 1000, 0));
+        ro(intParam("lastnote", "Last Note", 0, 1000, 0));
 
         addProgram("Feed Me", defaults());
         auto v = defaults(); v[kWarp] = 1.0f; v[kRing] = 0.8f; v[kCrush] = 0.7f; v[kChop] = 0; addProgram("Mangled", v);
@@ -350,13 +358,13 @@ public:
         if (selfSet_) return;
         switch (index)
         {
-            case kSample: posDirty_ = true; break;
+            case kSample: step(sampleIdx_, lastSampleVal_, v); posDirty_ = true; break;
             case kFeed:   if (v >= 0.5f) press(feedReq_); break;
             case kEmpty:  if (v >= 0.5f) press(emptyReq_); break;
             case kMutate: if (v >= 0.5f) press(mutateReq_); break;
             case kMangle: if (v >= 0.5f) press(mangleReq_); break;
             case kSaveChops: if (v >= 0.5f) press(saveReq_); break;
-            case kOneShot: osPosDirty_ = true; break;
+            case kOneShot: step(osIdx_, lastOsVal_, v); osPosDirty_ = true; break;
             case kLoadO1: case kLoadO2: case kLoadO3: if (v >= 0.5f) loadReq_.fetch_or(1u << (index - kLoadO1)); break;
             default:
                 if ((index >= kWarp && index <= kDrive) || index == kBars) dirty_ = true;
@@ -374,14 +382,25 @@ public:
             case kStatus: out = status_; return true;
             case kSample:
                 if (files_.empty()) out = "(put audio in MPC User/Feed Me)";
-                else out = fit(stem(files_[(size_t)pickIndex(i, files_.size())]), 30);
+                else out = fit(stem(files_[(size_t)pickIndex(sampleIdx_.load(), files_.size())]), 30);
                 return true;
             case kOneShot:
                 if (osFiles_.empty()) out = "(put audio in Feed Me/One Shots)";
-                else out = fit(stem(osFiles_[(size_t)pickIndex(i, osFiles_.size())]), 30);
+                else out = fit(stem(osFiles_[(size_t)pickIndex(osIdx_.load(), osFiles_.size())]), 30);
                 return true;
+            case kLastNote:
+            {
+                const int n = lastNote_.load();
+                if (n < 0) { out = "Hit a pad"; return true; }
+                static const char* nm[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+                const int pad = padForNote(n);
+                out = (pad >= 0 ? "Pad " + std::to_string(pad + 1) + "  \xC2\xB7  " : std::string("Not a pad  \xC2\xB7  ")) +
+                      "note " + std::to_string(n) + " " + nm[n % 12] + std::to_string(n / 12 - 2) +
+                      (getInt(kNoteMap) == 1 ? "  (Classic map)" : "  (Chromatic map)");
+                return true;
+            }
             case kOneShotPos:
-                out = osFiles_.empty() ? "0 / 0" : std::to_string(pickIndex(getInt(kOneShot), osFiles_.size()) + 1) + " / " + std::to_string(osFiles_.size());
+                out = osFiles_.empty() ? "0 / 0" : std::to_string(pickIndex(osIdx_.load(), osFiles_.size()) + 1) + " / " + std::to_string(osFiles_.size());
                 return true;
             case kOsRoot:
             {
@@ -390,7 +409,7 @@ public:
                 return true;
             }
             case kSamplePos:
-                out = files_.empty() ? "0 / 0" : std::to_string(pickIndex(getInt(kSample), files_.size()) + 1) + " / " + std::to_string(files_.size());
+                out = files_.empty() ? "0 / 0" : std::to_string(pickIndex(sampleIdx_.load(), files_.size()) + 1) + " / " + std::to_string(files_.size());
                 return true;
             case kOrb: out = std::to_string(i / kPhases) + "/5"; return true;
             case kRingHz: out = std::to_string((int)std::lround(20 + plain * plain * 1200)) + " Hz"; return true;
@@ -548,6 +567,12 @@ private:
 
     void handleMidi(const mpc::MidiEvent& ev, bool mangle)
     {
+        if (ev.isNoteOn())   // the PADS page lights a hardware pad hit in every mode, and shows the note
+        {
+            lastNote_.store(ev.note() & 127);
+            const int pi = padForNote(ev.note());
+            if (pi >= 0) padLit_.fetch_or(1u << pi);
+        }
         if (ev.isNoteOn() && !held_[ev.note() & 127]) { held_[ev.note() & 127] = true; ++heldCount_; }
         else if (ev.isNoteOff() && held_[ev.note() & 127]) { held_[ev.note() & 127] = false; --heldCount_; }
         else if (ev.isAllNotesOff()) { for (auto& h : held_) h = false; heldCount_ = 0; }
@@ -955,7 +980,7 @@ private:
     {
         std::lock_guard<std::mutex> lk(textMu_);
         if (files_.empty()) return {};
-        return files_[(size_t)pickIndex(getInt(kSample), files_.size())];
+        return files_[(size_t)pickIndex(sampleIdx_.load(), files_.size())];
     }
 
     void run()
@@ -1041,10 +1066,13 @@ private:
             if (now - lastScan > std::chrono::seconds(4)) { scanFiles(); lastScan = now; }
             if (posDirty_.exchange(false)) bump(kSamplePos);
             if (osPosDirty_.exchange(false)) bump(kOneShotPos);
+            for (auto [idx, last] : { std::pair<int, std::atomic<float>*> { kSample, &lastSampleVal_ }, { kOneShot, &lastOsVal_ } })
+                if (getInt(idx) != kPickCentre) { setSelf(idx, (float)kPickCentre); last->store((float)kPickCentre); }
+            if (const int ln = lastNote_.load(); ln != shownNote_) { shownNote_ = ln; bump(kLastNote); }
             if (auto lr = loadReq_.exchange(0))
             {
                 std::string p;
-                { std::lock_guard<std::mutex> lk(textMu_); if (!osFiles_.empty()) p = osFiles_[(size_t)pickIndex(getInt(kOneShot), osFiles_.size())]; }
+                { std::lock_guard<std::mutex> lk(textMu_); if (!osFiles_.empty()) p = osFiles_[(size_t)pickIndex(osIdx_.load(), osFiles_.size())]; }
                 for (int k = 0; k < 3; ++k)
                     if (lr & (1u << k))
                     {
@@ -1093,6 +1121,16 @@ private:
     std::atomic<const Buf*> oneShot_[3] { { nullptr }, { nullptr }, { nullptr } };
     std::atomic<uint32_t> loadReq_ { 0 };
     std::atomic<bool> osPosDirty_ { false };
+    std::atomic<int> sampleIdx_ { 0 }, osIdx_ { 0 }, lastNote_ { -1 };
+    std::atomic<float> lastSampleVal_ { (float)kPickCentre }, lastOsVal_ { (float)kPickCentre };
+    int shownNote_ = -1;
+    // One step per move, whatever its size: up = next file, down = previous (wraps via pickIndex).
+    static void step(std::atomic<int>& idx, std::atomic<float>& last, float v)
+    {
+        const float prev = last.exchange(v);
+        if (v > prev + 0.25f) idx.fetch_add(1);
+        else if (v < prev - 0.25f) idx.fetch_sub(1);
+    }
     std::atomic<bool> inProcess_ { false };
     std::atomic<uint64_t> blocks_ { 0 };
     std::atomic<float> bpm_ { 90.f };
