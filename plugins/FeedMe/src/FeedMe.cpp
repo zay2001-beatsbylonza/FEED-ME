@@ -11,6 +11,8 @@
 //   Mangle mode  --> the warped sample cut into 16 chops on the pads; other keys play the last
 //                    chop melodically; SAVE CHOPS writes them as WAVs for a drum program -------+
 //   One-Shot     --> any oscillator can play a loaded WAV across the keys (a mini keygroup, Root knob)
+//   CHOP         --> the whole last-fed sample cut into 16 parts at its hits; pads play the parts, other keys
+//                    play the last part up and down; SAVE CHOPS writes the parts
 //   LOOP PLAY    --> hands-free (no key, no sequencer): the whole last-fed file (Original) or the warped
 //                    loop (Warped), for resampling on the MPC's Sampler screen
 //   Loop Trigger: Key = the loop only sounds while a key/pad is held; Auto = follows the sequencer; Off = never
@@ -97,6 +99,59 @@ enum P
 struct Buf { std::vector<float> l, r; int n = 0; };
 struct FeedSet { const Buf* b[kMaxFeeds] {}; int count = 0; };
 struct VarSet { const Buf* v[kPads] {}; };   // Mangle: one variation per pad
+// The whole last-fed file (LOOP PLAY Original, CHOP) and where CHOP cuts it: part i = start[i] .. start[i+1].
+struct OrigSet { const Buf* buf = nullptr; int start[kPads + 1] {}; };
+
+// CHOP: cut a sample into 16 parts at its hits (energy jumps), like the MPC's own Chop; if it has fewer clear
+// hits, the longest parts are split in half. Each cut is moved to the nearest zero crossing so it doesn't click.
+inline void findChops(const Buf& b, int start[kPads + 1])
+{
+    const int n = b.n, hop = 512, frames = std::max(1, n / hop);
+    std::vector<float> le((size_t)frames), flux((size_t)frames, 0.f);
+    for (int f = 0; f < frames; ++f)
+    {
+        double e = 0;
+        for (int i = f * hop; i < std::min(n, (f + 1) * hop); ++i) e += (double)b.l[(size_t)i] * b.l[(size_t)i] + (double)b.r[(size_t)i] * b.r[(size_t)i];
+        le[(size_t)f] = (float)std::log10(e / hop + 1e-9);
+    }
+    for (int f = 3; f < frames; ++f)
+        flux[(size_t)f] = std::max(0.f, le[(size_t)f] - (le[(size_t)f - 1] + le[(size_t)f - 2] + le[(size_t)f - 3]) / 3.f);
+    const int gap = std::max(4, frames / 40);   // parts at least 1/40 of the sample long
+    std::vector<int> order((size_t)frames);
+    for (int f = 0; f < frames; ++f) order[(size_t)f] = f;
+    std::sort(order.begin(), order.end(), [&](int a, int c) { return flux[(size_t)a] > flux[(size_t)c]; });
+    std::vector<int> cuts;
+    for (int f : order)
+    {
+        if ((int)cuts.size() >= kPads - 1 || flux[(size_t)f] < 0.3f) break;   // 0.3 = energy x2 over the last ~35 ms
+        if (f < gap || f > frames - gap) continue;
+        bool near = false;
+        for (int c : cuts) if (std::abs(c - f) < gap) { near = true; break; }
+        if (!near) cuts.push_back(f);
+    }
+    std::vector<int> st { 0 };
+    for (int c : cuts) st.push_back(c * hop);
+    st.push_back(n);
+    std::sort(st.begin(), st.end());
+    while ((int)st.size() < kPads + 1)   // not enough hits: split the longest part
+    {
+        size_t k = 0;
+        for (size_t i = 1; i + 1 < st.size(); ++i) if (st[i + 1] - st[i] > st[k + 1] - st[k]) k = i;
+        st.insert(st.begin() + (long)k + 1, (st[k] + st[k + 1]) / 2);
+    }
+    for (int i = 0; i <= kPads; ++i) start[i] = st[(size_t)i];
+    for (int i = 1; i < kPads; ++i)   // nearest zero crossing within ~3 ms
+    {
+        int best = start[i];
+        for (int d = 0; d < 128; ++d)
+        {
+            const int a = start[i] - d, c = start[i] + d;
+            if (a > start[i - 1] && a > 0 && (b.l[(size_t)a - 1] <= 0.f) != (b.l[(size_t)a] <= 0.f)) { best = a; break; }
+            if (c < start[i + 1] && c < n && c > 0 && (b.l[(size_t)c - 1] <= 0.f) != (b.l[(size_t)c] <= 0.f)) { best = c; break; }
+        }
+        start[i] = best;
+    }
+}
 
 struct WarpParams
 {
@@ -322,7 +377,7 @@ public:
         addParam(boolParam("mpc", "MPC Mode", false));
         addParam(choiceParam("notemap", "Note Map", { "Auto", "MPC Pads", "C1 Up", "Classic" }, 0));
         ro(intParam("samplepos", "Sample Pos", 0, 1000, 0));
-        addParam(choiceParam("mode", "Mode", { "Synth", "Mangle" }, 0));
+        addParam(choiceParam("mode", "Mode", { "Synth", "Mangle", "Chop" }, 0));
         addParam(boolParam("mangle", "Mangle", false));
         addParam(boolParam("savechops", "Save Chops", false));
         addParam(choiceParam("looptrig", "Loop Trigger", { "Key", "Auto", "Off" }, 0));
@@ -371,7 +426,7 @@ public:
         }
         delete warpPub_.exchange(nullptr);
         if (const VarSet* vs = varsPub_.exchange(nullptr)) { for (auto* x : vs->v) delete x; delete vs; }
-        delete origPub_.exchange(nullptr);
+        if (const OrigSet* os = origPub_.exchange(nullptr)) { delete os->buf; delete os; }
         for (auto& o : oneShot_) delete o.exchange(nullptr);
         for (auto& r : retired_) r.del();
     }
@@ -391,6 +446,7 @@ public:
         for (auto& v : voices_) { v.env.reset(); v.flt.reset(); v.note = -1; }
         for (auto& p : pads_) p.on = false;
         for (auto& v : voices_) { v.src = nullptr; v.autoOff = -1; }
+        for (auto& k : keyParts_) k.on = false;
         for (auto& h : held_) h = false;
         heldCount_ = 0; loopG_ = 0.0f;
         yumPos_ = -1.0;
@@ -519,7 +575,8 @@ public:
         for (auto& p : pads_)
         {
             if (!p.on) continue;
-            bool ok = p.buf == wb && wb;
+            const OrigSet* osNow = origPub_.load(std::memory_order_acquire);
+            bool ok = (p.buf == wb && wb) || (osNow && p.buf == osNow->buf);
             for (int k = 0; fs && k < fs->count && !ok; ++k) ok = p.buf == fs->b[k];
             if (!ok) p.on = false;
         }
@@ -535,7 +592,9 @@ public:
         // LOOP PLAY: hands-free, needs no key or sequencer; restarts from the top each time it's switched on
         lpOn_ = getBool(kLoopPlay);
         lpOrig_ = getInt(kLoopSrc) == 0;
-        aOrig_ = origPub_.load(std::memory_order_acquire);
+        aOrigSet_ = origPub_.load(std::memory_order_acquire);
+        aOrig_ = aOrigSet_ ? aOrigSet_->buf : nullptr;
+        for (auto& k : keyParts_) if (k.on && k.buf != aOrig_) k.on = false;
         if (lpOn_ && !lpWasOn_) { lpPos_ = 0; lpPpq_ = 0.0; }
         lpWasOn_ = lpOn_;
         if (aOrig_ && lpPos_ >= aOrig_->n) lpPos_ = 0;
@@ -547,20 +606,21 @@ public:
         double bpm = (t.valid && t.tempoValid && t.bpm > 20.0) ? t.bpm : (double)getInt(kBpm);
         const bool hostPlaying = t.valid && t.playing && t.ppqValid;
         const bool preview = getBool(kPreview);
-        const bool mangle = getInt(kMode) == 1;
+        const int mode = getInt(kMode);   // 0 Synth, 1 Mangle, 2 Chop
+        const bool mangle = mode == 1, chop = mode == 2;
         const int trig = getInt(kLoopTrig);   // 0 Key, 1 Auto, 2 Off
         const bool keyTrig = trig == 0;
         const double ppqPerSample = bpm / 60.0 / sr_;
         // Loop gate. Key: only while a key/pad is held (position still from the song when the
         // sequencer runs, otherwise it starts on the first key). Auto: follows the sequencer / Preview.
-        auto gate = [&]() { return !mangle && wb && trig != 2 && (keyTrig ? heldCount_ > 0 : (hostPlaying || preview)); };
+        auto gate = [&]() { return mode == 0 && wb && trig != 2 && (keyTrig ? heldCount_ > 0 : (hostPlaying || preview)); };
         auto ppqAt = [&](int c) { return hostPlaying ? t.ppqPos + c * ppqPerSample : freePpq_ + c * ppqPerSample; };
         bpm_.store((float)bpm);
         loopRunning_.store(gate());
         beat_.store(gate() ? (int)std::floor(ppqAt(0)) : -1);
 
         if (auto taps = padTap_.exchange(0))   // pads tapped on the screen
-            for (int i = 0; i < kPads; ++i) if (taps & (1u << i)) { if (mangle) padVariation(i, 1.0f); else hitPad(i, 1.0f); }
+            for (int i = 0; i < kPads; ++i) if (taps & (1u << i)) { if (chop) partHit(i, 1.0f); else if (mangle) padVariation(i, 1.0f); else hitPad(i, 1.0f); }
 
         if (int y = yumReq_.exchange(0); y > 0 && !yum_.empty())
         {
@@ -589,7 +649,7 @@ public:
             if (at > cursor) render(ctx, cursor, at - cursor, ppqAt(cursor), ppqPerSample, gate());
             cursor = std::max(cursor, at);
             const int before = heldCount_;
-            handleMidi(ev, mangle);
+            handleMidi(ev, mangle, chop);
             if (keyTrig && !hostPlaying && before == 0 && heldCount_ > 0) freePpq_ = -at * ppqPerSample;   // loop starts on the key
         }
         if (cursor < ctx.numFrames) render(ctx, cursor, ctx.numFrames - cursor, ppqAt(cursor), ppqPerSample, gate());
@@ -616,6 +676,7 @@ private:
         mpc::dsp::ADSR env; mpc::dsp::SVF flt;
     };
     struct Pad { const Buf* buf = nullptr; int pos = 0, end = 0; float gain = 0; bool on = false; };
+    struct KeyPart { const Buf* buf = nullptr; double pos = 0, rate = 1; int end = 0, note = -1; float gain = 0, fade = 1; bool on = false, releasing = false; };
 
     std::vector<float> defaults() const
     {
@@ -645,7 +706,7 @@ private:
         }
     }
 
-    void handleMidi(const mpc::MidiEvent& ev, bool mangle)
+    void handleMidi(const mpc::MidiEvent& ev, bool mangle, bool chop)
     {
         if (ev.isNoteOn() && learnStep_.load() >= 0)   // LEARN: record this pad's note, make no sound
         {
@@ -666,6 +727,24 @@ private:
         else if (ev.isNoteOff() && held_[ev.note() & 127]) { held_[ev.note() & 127] = false; --heldCount_; }
         else if (ev.isAllNotesOff()) { for (auto& h : held_) h = false; heldCount_ = 0; }
 
+        if (chop)   // CHOP: each pad plays its part of the sample; other keys play the last part up and down
+        {
+            if (ev.isNoteOn())
+            {
+                const int pi = padForNote(ev.note());
+                if (pi >= 0) partHit(pi, ev.velocity() / 127.0f);
+                else keyPart(ev.note(), ev.velocity() / 127.0f);
+            }
+            else if (ev.isNoteOff())
+            {
+                for (auto& k : keyParts_) if (k.on && k.note == ev.note()) k.releasing = true;
+            }
+            else if (ev.isAllNotesOff())
+            {
+                for (auto& k : keyParts_) k.releasing = true;
+            }
+            return;
+        }
         if (mangle)   // Sample Mangle: each pad is a variation (one-shot); other keys play the last one as a keygroup
         {
             if (ev.isNoteOn())
@@ -716,6 +795,24 @@ private:
         }
         p.gain = vel; p.on = true;
         padLit_.fetch_or(1u << i);
+    }
+
+    // CHOP: a pad plays its part, untouched, from its cut to the next (an MPC-style one-shot chop).
+    void partHit(int i, float vel)
+    {
+        padLit_.fetch_or(1u << i);
+        if (!aOrigSet_) { needChop_.store(true); return; }
+        lastPart_ = i;
+        Pad& p = pads_[(size_t)i];
+        p.buf = aOrig_; p.pos = aOrigSet_->start[i]; p.end = aOrigSet_->start[i + 1]; p.gain = vel; p.on = true;
+    }
+    // CHOP: other keys play the last part hit, pitched from C3 (60), held like a keygroup.
+    void keyPart(int note, float vel)
+    {
+        if (!aOrigSet_) { needChop_.store(true); return; }
+        KeyPart& k = keyParts_[(size_t)(nextKeyPart_++ % (int)keyParts_.size())];
+        k.buf = aOrig_; k.pos = aOrigSet_->start[lastPart_]; k.end = aOrigSet_->start[lastPart_ + 1];
+        k.rate = std::pow(2.0, (note - 60) / 12.0); k.gain = vel; k.note = note; k.on = true; k.releasing = false; k.fade = 1.f;
     }
 
     // Mangle: a pad plays its own variation as a one-shot at the original pitch (note 60), through the
@@ -875,6 +972,17 @@ private:
                 r += p.buf->r[(size_t)p.pos] * p.gain * fade;
                 if (++p.pos >= p.end) p.on = false;
             }
+            for (auto& k : keyParts_)   // CHOP parts played from the keys
+            {
+                if (!k.on) continue;
+                const int j = (int)k.pos;
+                if (j + 1 >= k.end) { k.on = false; continue; }
+                if (k.releasing) { k.fade -= 1.0f / (0.01f * (float)sr_); if (k.fade <= 0.f) { k.on = false; continue; } }
+                const float fr = (float)(k.pos - j), tail = std::min(1.0f, (float)(k.end - j) / 256.0f), g = k.gain * k.fade * tail;
+                l += (k.buf->l[(size_t)j] * (1 - fr) + k.buf->l[(size_t)j + 1] * fr) * g;
+                r += (k.buf->r[(size_t)j] * (1 - fr) + k.buf->r[(size_t)j + 1] * fr) * g;
+                k.pos += k.rate;
+            }
 
             if (yumPos_ >= 0.0)   // robot elf: pitched up, ring-modded, metallic comb, high-passed
             {
@@ -916,21 +1024,25 @@ private:
 
     struct Retired
     {
-        const Buf* b = nullptr; const FeedSet* f = nullptr; const VarSet* vs = nullptr; uint64_t at = 0;
+        const Buf* b = nullptr; const FeedSet* f = nullptr; const VarSet* vs = nullptr; uint64_t at = 0; const OrigSet* os = nullptr;
         void del()
         {
             if (vs) for (auto* x : vs->v) delete x;
-            delete b; delete f; delete vs; b = nullptr; f = nullptr; vs = nullptr;
+            if (os) delete os->buf;
+            delete b; delete f; delete vs; delete os; b = nullptr; f = nullptr; vs = nullptr; os = nullptr;
         }
     };
-    void retire(const Buf* b, const FeedSet* f, const VarSet* vs = nullptr) { if (b || f || vs) retired_.push_back({ b, f, vs, blocks_.load() }); }
+    void retire(const Buf* b, const FeedSet* f, const VarSet* vs = nullptr, const OrigSet* os = nullptr)
+    {
+        if (b || f || vs || os) retired_.push_back({ b, f, vs, blocks_.load(), os });
+    }
     void collect()
     {
         // safe once the audio thread has started a block after retirement, or is not inside one
         const bool idle = !inProcess_.load(std::memory_order_seq_cst);
         const uint64_t now = blocks_.load(std::memory_order_seq_cst);
         for (auto& r : retired_) if (idle || now > r.at + 1) r.del();
-        retired_.erase(std::remove_if(retired_.begin(), retired_.end(), [](const Retired& r) { return !r.b && !r.f && !r.vs; }), retired_.end());
+        retired_.erase(std::remove_if(retired_.begin(), retired_.end(), [](const Retired& r) { return !r.b && !r.f && !r.vs && !r.os; }), retired_.end());
     }
 
     WarpParams readWarp() const
@@ -1115,7 +1227,7 @@ private:
         if (old) for (int k = 0; k < old->count; ++k) retire(old->b[k], nullptr);
         retire(warpPub_.exchange(nullptr, std::memory_order_acq_rel), old);
         retire(nullptr, nullptr, varsPub_.exchange(nullptr, std::memory_order_acq_rel));
-        retire(origPub_.exchange(nullptr, std::memory_order_acq_rel), nullptr);
+        retire(nullptr, nullptr, nullptr, origPub_.exchange(nullptr, std::memory_order_acq_rel));
         origPath_.clear();
         { std::lock_guard<std::mutex> lk(textMu_); fedPaths_.clear(); }
     }
@@ -1140,6 +1252,7 @@ private:
     // Write the 16 pad variations to MPC User/Feed Me/Mangled/<name>/ (pad 01 ... pad 16) for drum programs.
     void saveChops()
     {
+        if (getInt(kMode) == 2) { saveParts(); return; }
         const VarSet* vs = varsPub_.load();   // only this thread retires it, so it stays alive here
         if (!vs) { say("Feed me, then press MANGLE."); return; }
         std::string name;
@@ -1156,6 +1269,36 @@ private:
             ok = writeWav(dir + "/" + name + " pad " + num + ".wav", vs->v[i]->l.data(), vs->v[i]->r.data(), vs->v[i]->n, sr);
         }
         say(ok ? "Saved 16 pads: Feed Me/Mangled" : "Couldn't save the pads.");
+    }
+
+    // Decode the whole file (up to 4 min), find CHOP's 16 cuts, publish both together.
+    const OrigSet* loadOriginal(const std::string& path)
+    {
+        origPath_ = path;
+        Buf* b = decode(path, 240.0);
+        OrigSet* os = nullptr;
+        if (b) { os = new OrigSet; os->buf = b; findChops(*b, os->start); }
+        retire(nullptr, nullptr, nullptr, origPub_.exchange(os, std::memory_order_acq_rel));
+        return os;
+    }
+
+    // CHOP: write the 16 parts of the original to MPC User/Feed Me/Chopped/<name>/ (part 01 ... part 16).
+    void saveParts()
+    {
+        const OrigSet* os = origPub_.load();   // only this thread retires it
+        if (!os) { say("Feed me, and CHOP cuts it into 16 parts."); return; }
+        std::string name = fit(stem(origPath_), 24);
+        for (auto& c : name) if (c == '/' || c == '\\' || c == ':') c = '_';
+        const std::string base = drive_ + "/Feed Me/Chopped", dir = base + "/" + name;
+        mkdir((drive_ + "/Feed Me").c_str(), 0775); mkdir(base.c_str(), 0775); mkdir(dir.c_str(), 0775);
+        bool ok = true;
+        for (int i = 0; i < kPads && ok; ++i)
+        {
+            char num[12]; std::snprintf(num, sizeof num, "%02d", i + 1);
+            const int a = os->start[i], len = os->start[i + 1] - a;
+            ok = writeWav(dir + "/" + name + " part " + num + ".wav", os->buf->l.data() + a, os->buf->r.data() + a, len, (int)std::lround(sr_));
+        }
+        say(ok ? "Saved 16 parts: Feed Me/Chopped" : "Couldn't save the parts.");
     }
 
     std::string pickedPath()
@@ -1243,6 +1386,20 @@ private:
             }
             if (saveReq_.exchange(false)) { saveChops(); release(kSaveChops); }
             if (needMangle_.exchange(false)) say("Feed me, then press MANGLE.");
+            if (getInt(kMode) == 2)   // CHOP: the last-fed sample, whole, cut into 16 parts
+            {
+                std::string last;
+                { std::lock_guard<std::mutex> lk(textMu_); if (!fedPaths_.empty()) last = fedPaths_.back(); }
+                if (last.empty()) { if (!chopAsked_) { chopAsked_ = true; say("Feed me, and CHOP cuts it into 16 parts."); } }
+                else if (last != origPath_ || !chopSaid_)
+                {
+                    if (last == origPath_ || loadOriginal(last)) say("Chopped " + fit(stem(last), 20) + " into 16 parts.");
+                    else say("Can't chop that file.");
+                    chopSaid_ = true;
+                }
+            }
+            else { chopSaid_ = false; chopAsked_ = false; }
+            if (needChop_.exchange(false) && getInt(kMode) == 2) say("Feed me, and CHOP cuts it into 16 parts.");
             if (getBool(kLoopPlay))
             {
                 std::string last;
@@ -1250,12 +1407,9 @@ private:
                 if (last.empty()) { setSelf(kLoopPlay, 0.0f); say("Feed me first, then LOOP PLAY."); }
                 else if (getInt(kLoopSrc) == 0 && last != origPath_)
                 {
-                    origPath_ = last;
-                    Buf* b = decode(last, 240.0);   // the whole file, up to 4 minutes
-                    retire(origPub_.exchange(b, std::memory_order_acq_rel), nullptr);
-                    if (b)
+                    if (const OrigSet* os = loadOriginal(last))
                     {
-                        const int sec = (int)std::lround(b->n / sr_);
+                        const int sec = (int)std::lround(os->buf->n / sr_);
                         char t[16]; std::snprintf(t, sizeof t, "%d:%02d", sec / 60, sec % 60);
                         say("Looping " + fit(stem(last), 22) + " (" + t + ")");
                     }
@@ -1333,7 +1487,9 @@ private:
     // audio-thread state
     std::array<Voice, kVoices> voices_;
     std::array<Pad, kPads> pads_;
-    int lastVar_ = 0, heldCount_ = 0;
+    int lastVar_ = 0, heldCount_ = 0, lastPart_ = 0, nextKeyPart_ = 0;
+    std::array<KeyPart, 8> keyParts_;
+    const OrigSet* aOrigSet_ = nullptr;
     const VarSet* aVars_ = nullptr;
     bool held_[128] {};
     float loopG_ = 0.0f, lpG_ = 0.0f;
@@ -1373,8 +1529,9 @@ private:
     std::atomic<bool> feedReq_ { false }, emptyReq_ { false }, mutateReq_ { false }, padFeedReq_ { false };
     std::atomic<bool> mangleReq_ { false }, saveReq_ { false }, needMangle_ { false };
     std::atomic<const VarSet*> varsPub_ { nullptr };
-    std::atomic<const Buf*> origPub_ { nullptr };   // LOOP PLAY Original: the whole last-fed file
-    std::string origPath_; bool lpSaidWarped_ = false;
+    std::atomic<const OrigSet*> origPub_ { nullptr };   // LOOP PLAY Original and CHOP: the whole last-fed file + cuts
+    std::atomic<bool> needChop_ { false };
+    std::string origPath_; bool lpSaidWarped_ = false, chopSaid_ = false, chopAsked_ = false;
     WarpParams lastVarWarp_ {}; float lastVarBpm_ = 0.f; bool varDirty_ = true;
     std::array<std::atomic<int>, kPads> learned_ {};
     std::atomic<int> learnStep_ { -1 };
