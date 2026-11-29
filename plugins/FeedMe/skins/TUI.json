@@ -4225,7 +4225,7 @@
          "imageType": "FilmStrip",
          "colour": "0",
          "image": "orb.png",
-         "numFrames": 72,
+         "numFrames": 48,
          "handleName": "Data"
         }
        },

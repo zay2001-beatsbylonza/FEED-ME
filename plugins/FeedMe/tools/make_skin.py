@@ -3,7 +3,7 @@
 
 Runs the SDK's gen_ui.py with ui.json, then:
   * FEED page: a console background (starfield, intake-port window, title), the feed circle
-    (a film strip following the "Orb" value: 6 sizes x 12 spin frames, so it grows with
+    (a film strip following the "Orb" value: 6 sizes x 8 spin frames, so it grows with
     every feed and spins faster when fuller), the status line ("Yum. Feed me more."),
     a wide sample picker with "3 / 12", and big FEED ME / MUTATE / EMPTY buttons.
   * OSC / WARP / AMP pages: the same starfield console behind the knobs.
@@ -30,7 +30,7 @@ PORT = (24, 12, 600, 322)            # the intake-port window (feed circle)
 ORB = 300                            # orb frame size
 ORB_POS = (PORT[0] + (PORT[2] - ORB) // 2, PORT[1] + 11)
 STATUS = (650, 236, 600, 52)
-SIZES, PHASES = 6, 12
+SIZES, PHASES = 6, 8   # 48 frames x 300 px = 14400 px (MPC image limit 16384 px)
 BUTTONS = {"Feed Me": ("TAP TO", "FEED ME"), "Mutate": ("RE-CHOP", "MUTATE"), "Empty": ("RESET", "EMPTY"),
            "Mangle": ("SAMPLE", "MANGLE"), "Save Chops": ("16 WAVS", "SAVE CHOPS"),
            "Load Osc 1": ("LOAD TO", "OSC 1"), "Load Osc 2": ("LOAD TO", "OSC 2"), "Load Osc 3": ("LOAD TO", "OSC 3")}
@@ -160,7 +160,7 @@ def orb_strip():
             gd.ellipse([S / 2 - gr, S / 2 - gr, S / 2 + gr, S / 2 + gr], fill=(61, 220, 132, 40 + size * 18))
             fr.alpha_composite(glow.filter(ImageFilter.GaussianBlur(S * 0.06)))
             d = ImageDraw.Draw(fr)
-            spin = (ph / PHASES) * (2 * math.pi / 8)   # 1/8 turn over 12 frames: loops without a jump
+            spin = (ph / PHASES) * (2 * math.pi / 8)   # 1/8 turn over 8 frames: loops without a jump
             for q in range(live):
                 a, rr, z, c, sgn = parts[q]
                 ang = a + sgn * spin * (1 + z)

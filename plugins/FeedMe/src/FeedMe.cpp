@@ -52,7 +52,7 @@
 namespace feedme {
 
 const int kBarsOf[3] = { 1, 2, 4 };
-constexpr int kMaxFeeds = 5, kVoices = 7, kPads = 16, kSizes = 6, kPhases = 12;
+constexpr int kMaxFeeds = 5, kVoices = 7, kPads = 16, kSizes = 6, kPhases = 8;   // 48 frames x 300 px = 14400 px: under the MPC's 16384 px image limit
 constexpr int kOrbFrames = kSizes * kPhases;
 constexpr float kTwoPi = 6.28318530718f;
 const int kClassicMap[kPads] = { 37, 36, 42, 82, 40, 38, 46, 44, 48, 47, 45, 43, 49, 55, 51, 53 };
