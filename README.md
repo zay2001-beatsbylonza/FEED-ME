@@ -8,9 +8,11 @@ The paid desktop version (AU/VST3 for your DAW) is sold separately. This MPC ver
 
 ## New in 1.1
 - **Nothing plays until you ask.** **Loop Trigger** (WARP page) is now **Key** by default: hitting play or record starts no sound. The warped loop plays only while you hold a key or pad, still on the beat, so it lands in a recording only when you want it. **Off** = never, **Auto** = the old always-on behavior.
-- **Sample Mangle mode.** Feed a sample (or just pick one), press **MANGLE**. The warped version is cut into **16 chops on pads 1–16**. Pads outside the 16 notes, and the rest of the keys, play the last chop you hit **melodically**. Turn the WARP knobs and the chops change live. **MANGLE** again rolls a new mangle. **Mode** switches back to Synth.
-- **SAVE CHOPS** writes the 16 chops plus the full loop as WAVs to **MPC User › Feed Me › Mangled › <name>**, ready to load into a regular drum program.
-- **PADS page:** 16 on-screen pads (Bank A layout) that light when hit and can be tapped.
+- **Sample Mangle mode.** Feed a sample (or just pick one) and press **MANGLE**: the **16 pads become 16 different mangled versions** of it (clean chop, reversed, octave up, octave down, stutter, crushed, ring-modded, driven, big chunks, glitch, and more). Each pad plays like an MPC one-shot, through the oscillators, filter and envelope (MANGLE sets the oscillator playing the sample to full and the other two to a light layer). The other keys play the **last pad you hit up and down the keyboard**, like a keygroup. Turn the WARP knobs and all 16 change live; **MUTATE** rolls 16 new ones; **Mode** (SYNTH / MANGLE) switches back.
+- **SAVE CHOPS** writes the 16 pad variations as WAVs (`... pad 01.wav` to `pad 16.wav`) to **MPC User › Feed Me › Mangled › <name>**, ready for a regular drum program.
+- **PADS page:** 16 on-screen pads (Bank A layout) that light when you hit the real pads and can be tapped. The line at the top shows which pad and note just came in.
+- **Pads line up out of the box:** **Note Map** defaults to **MPC** (pad 1 = note 24 ... pad 16 = note 39, what a plugin track's pads send). If your pads still don't match, press **LEARN** (WARP page) and hit pads 1 to 16 once: FEED ME remembers your MPC's notes (saved with the project) and switches Note Map to **LEARNED**. C1 and CLASSIC are there too.
+- **Every switch shows its setting** in words (SYNTH / MANGLE, KEY / AUTO / OFF, 1 / 2 / 4 bars, MPC / C1 / CLASSIC / LEARNED).
 - **One-Shot keygroups (SOUNDS page):** pick a WAV, press **Load → Osc 1/2/3**, and that oscillator plays it across the keys. Set **Root** to the note it was recorded at (default C3). **Loop** keeps pads and strings sounding while held. Layer up to 3, or mix with the synth waves and warp. Sounds come from **MPC User › Feed Me › One Shots** (listed first), then Feed Me and From Computer. They save with the project.
 
 ## What it does
@@ -22,7 +24,7 @@ The paid desktop version (AU/VST3 for your DAW) is sold separately. This MPC ver
 - **WARP page:** Amount, Chop (1/32 to 1/4), Reverse, Stutter, Pitch, Ring, Ring Hz, Crush, Drive. Turning them re-chops the loop live, still on the grid.
 - **AMP page:** Cutoff, Reso and the Attack / Decay / Sustain / Release envelope.
 - **Q-Links:** in Program Q-Link mode the 16 knobs play the warp and filter. Buttons are never on a Q-Link, so a bumped knob can't feed or empty anything.
-- **MPC Mode:** pads 1–5 play your fed samples and pads 6–16 play slices of the warped loop. Hitting an empty feed pad (1–5) feeds the picked sample. On a plugin track, pads send chromatic notes, so keep **Note Map: Chromatic**. Use **Classic** if your notes come in on the MPC drum layout.
+- **MPC Mode:** pads 1–5 play your fed samples and pads 6–16 play slices of the warped loop. Hitting an empty feed pad (1–5) feeds the picked sample.
 - **Saves with your project:** the knobs, the fed samples (as file paths) and the exact chop. They come back, without a yum, when the project opens.
 
 ## Feeding it samples

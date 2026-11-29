@@ -33,7 +33,11 @@ STATUS = (650, 236, 600, 52)
 SIZES, PHASES = 6, 8   # 48 frames x 300 px = 14400 px (MPC image limit 16384 px)
 BUTTONS = {"Feed Me": ("TAP TO", "FEED ME"), "Mutate": ("RE-CHOP", "MUTATE"), "Empty": ("RESET", "EMPTY"),
            "Mangle": ("SAMPLE", "MANGLE"), "Save Chops": ("16 WAVS", "SAVE CHOPS"),
-           "Load Osc 1": ("LOAD TO", "OSC 1"), "Load Osc 2": ("LOAD TO", "OSC 2"), "Load Osc 3": ("LOAD TO", "OSC 3")}
+           "Load Osc 1": ("LOAD TO", "OSC 1"), "Load Osc 2": ("LOAD TO", "OSC 2"), "Load Osc 3": ("LOAD TO", "OSC 3"),
+           "Learn Pads": ("HIT PADS 1-16", "LEARN")}
+# Multi-choice switches: each option's name is printed on its segment, so you can see what's set.
+SEGMENTS = {"Mode": ["SYNTH", "MANGLE"], "Bars": ["1", "2", "4"], "Loop Trigger": ["KEY", "AUTO", "OFF"],
+            "Note Map": ["MPC", "C1", "CLASSIC", "LEARNED"]}
 PADS = ["Pad %d" % i for i in range(1, 17)]
 PICKERS = [(0, "Sample", "Sample Pos"), (3, "One-Shot", "One-Shot Pos")]   # (tab, picker, readout)
 TABS = 6
@@ -184,6 +188,22 @@ def orb_strip():
     return strip
 
 
+def segment_image(text, lit, w, h=44):
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    if lit:
+        d.rounded_rectangle([0, 0, w - 1, h - 1], 8, fill=HOT, outline=(190, 255, 215, 255), width=2)
+        ink = DARK
+    else:
+        d.rounded_rectangle([0, 0, w - 1, h - 1], 8, fill=(12, 32, 21, 255), outline=(47, 125, 80, 255), width=2)
+        ink = DIM
+    size = 20
+    while size > 11 and d.textlength(text, font=font(True, size)) > w - 8:
+        size -= 1
+    d.text((w / 2, h / 2), text, font=font(True, size), fill=ink, anchor="mm")
+    return img
+
+
 def button_image(top, big, lit, W=266, H=95):
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -271,6 +291,9 @@ def main():
         # PADS page: which pad / note just came in (helps match the MPC's pad notes to the Note Map)
         tabs[1].append(label("lastnote", "Value", 40, 12, 1200, 30,
                              text_style(20, "ff5fd08f", "left verticallyCentred"), index["Last Note"]))
+        # WARP page: the status line, so LEARN's prompts and confirmations show where the button is
+        tabs[4].append(label("status", "Value", 40, 12, 1200, 30,
+                             text_style(20, "ffe2c044", "left verticallyCentred"), index["Status"]))
 
         # --- the sample picker: name, big pick, "3 / 12"; a value-only knob on top takes turns and drags ---
         actions = [a for a in slider_def["actions"] if a.get("handler") != "Show Overlay"]
@@ -336,10 +359,42 @@ def main():
             locals_.append({"key": key, "value": c2})
             inst["componentData"]["type"] = key
             swapped += 1
+        # labelled segmented switches (built from the kit's radio component: focus + name + one button per option)
+        radio = next(lc["value"] for lc in locals_ if lc["key"] in ("radio3", "radio2"))
+        seg_btn = next(c for c in radio["componentsData"] if c["componentData"]["type"] == "Button")
+        name_lab = next(c for c in radio["componentsData"] if c["componentData"]["name"] == "name")
+        segs_done = 0
+        for inst in [c for t in tabs for c in t]:
+            name = inst["componentData"]["name"]
+            if name not in SEGMENTS:
+                continue
+            opts = SEGMENTS[name]
+            n, gap = len(opts), 4
+            sw = (248 - gap * (n - 1)) // n
+            key = "segs_" + slug(name)
+            comp = copy.deepcopy(radio)
+            parts = [copy.deepcopy(c) for c in radio["componentsData"] if c["componentData"]["type"] == "Focus"]
+            parts.append(copy.deepcopy(name_lab))
+            for i, text in enumerate(opts):
+                on_png, off_png = "seg_%s_%d_on.png" % (slug(name), i), "seg_%s_%d_off.png" % (slug(name), i)
+                segment_image(text, True, sw).save(os.path.join(gen, on_png))
+                segment_image(text, False, sw).save(os.path.join(gen, off_png))
+                b = copy.deepcopy(seg_btn)
+                b["componentData"]["name"] = "seg %d" % i
+                b["componentData"]["data"].update({"onImage": on_png, "offImage": off_png, "buttonId": i, "numButtonsInGroup": n})
+                b["bounds"]["bounds"] = "%d 52 %d 44" % (15 + i * (sw + gap), sw)
+                parts.append(b)
+            comp["componentsData"] = parts
+            locals_.append({"key": key, "value": comp})
+            inst["componentData"]["type"] = key
+            segs_done += 1
+        if segs_done != len(SEGMENTS):
+            sys.exit("make_skin: expected %d segmented switches, found %d" % (len(SEGMENTS), segs_done))
+
         if swapped != len(BUTTONS) + len(PADS):
             sys.exit("make_skin: expected %d buttons, found %d" % (len(BUTTONS) + len(PADS), swapped))
         # FEED page: the Q-Link highlight is a thin strip at the top of each column, not a box over the art
-        for ti in (0, 1, 3):   # FEED, PADS, SOUNDS
+        for ti in (0, 1, 3, 4):   # FEED, PADS, SOUNDS, WARP
             page["tabs"][ti]["qlinkBoundsData"] = ["%d 0 248 10" % x for x in (38, 358, 678, 998)]
         json.dump(tui, open(tui_path, "w"), indent=1)
 

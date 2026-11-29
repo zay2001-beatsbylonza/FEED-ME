@@ -93,14 +93,14 @@ int main()
 
         // MPC Mode: pad 1 (chromatic note 36) plays feed 1, pad 16 (note 51) a warped slice
         r.fm.set(kMpc, 1);
-        CHECK(r.run(20, { mpc::MidiEvent::noteOn(9, 36, 127) }) > 0.05f, "MPC Mode: pad 1 plays fed sample 1");
+        CHECK(r.run(20, { mpc::MidiEvent::noteOn(9, 24, 127) }) > 0.05f, "MPC Mode: pad 1 (note 24, MPC Pads map) plays fed sample 1");
         r.run(400);
-        CHECK(r.run(20, { mpc::MidiEvent::noteOn(9, 51, 127) }) > 0.05f, "MPC Mode: pad 16 plays a warped slice");
+        CHECK(r.run(20, { mpc::MidiEvent::noteOn(9, 39, 127) }) > 0.05f, "MPC Mode: pad 16 (note 39) plays a warped slice");
         r.run(100);
         // empty feed pad 4 feeds the picked sample
-        r.run(2, { mpc::MidiEvent::noteOn(9, 39, 127) }); r.wait(500); r.run(2); r.wait(200);
+        r.run(2, { mpc::MidiEvent::noteOn(9, 27, 127) }); r.wait(500); r.run(2); r.wait(200);
         CHECK(r.fm.getInt(kOrb) / kPhases == 4, "MPC Mode: tapping empty pad 4 feeds it");
-        r.fm.set(kNoteMap, 1);   // Classic: pad 1 = note 37
+        r.fm.set(kNoteMap, 2);   // Classic: pad 1 = note 37
         CHECK(r.run(20, { mpc::MidiEvent::noteOn(9, 37, 127) }) > 0.05f, "Classic note map: note 37 hits pad 1");
         r.fm.set(kNoteMap, 0); r.fm.set(kMpc, 0); r.run(400);
 
@@ -111,21 +111,37 @@ int main()
         CHECK(r.text(kStatus) == "Mutated.", "MUTATE re-chops");
         CHECK(r.run(60) >= 0.f, "audio stays clean through live re-chops");
 
-        // Sample Mangle mode: MANGLE -> 16 chops on the pads, keys play the last chop melodically
+        // Sample Mangle mode: MANGLE -> 16 variations on the pads (one-shots through the oscillators), keys play the last one
         r.playing = false; r.fm.set(kMpc, 0); r.run(200);
         r.fm.set(kMangle, 1); r.run(4); r.wait(400); r.run(4);
-        CHECK(r.fm.getInt(kMode) == 1 && r.text(kStatus) == "Mangled! 16 chops on the pads.", "MANGLE switches to Mangle mode");
+        CHECK(r.fm.getInt(kMode) == 1 && r.text(kStatus) == "Mangled! 16 variations on the pads.", "MANGLE switches to Mangle mode");
+        CHECK(r.fm.getInt(kO1Wave) == 4 || r.fm.getInt(kO2Wave) == 4 || r.fm.getInt(kO3Wave) == 4, "an oscillator plays the variations");
         r.run(20);
         CHECK(r.run(4) < 0.001f, "Mangle mode: silent until a pad is hit");
-        CHECK(r.run(6, { mpc::MidiEvent::noteOn(9, 36, 127) }) > 0.02f, "Mangle: pad 1 plays chop 1");
+        auto grab = [&](int note) {   // the first ~0.35 s of what a pad plays
+            std::vector<float> w; r.run(1, { mpc::MidiEvent::noteOn(9, note, 127) });
+            for (int b = 0; b < 60; ++b) { r.run(1); w.insert(w.end(), r.L.begin(), r.L.end()); }
+            r.run(700); return w; };
+        auto diff = [](const std::vector<float>& a, const std::vector<float>& b) {   // 0 = identical, ~1.4 = unrelated
+            double d = 0, e = 0; for (size_t i = 0; i < a.size(); ++i) { d += (a[i] - b[i]) * (a[i] - b[i]); e += a[i] * a[i]; }
+            return e > 0 ? std::sqrt(d / e) : 0.0; };
+        const auto p1 = grab(24), p2 = grab(25), p5 = grab(28), p1b = grab(24);
+        const double d12 = diff(p1, p2), d15 = diff(p1, p5), d11 = diff(p1, p1b);
+        std::printf("INFO  waveform difference: pad1 vs pad2 %.2f, pad1 vs pad5 %.2f, pad1 vs pad1 again %.2f\n", d12, d15, d11);
+        CHECK(d11 < 0.05, "Mangle: the same pad plays the same variation every time");
+        CHECK(d12 > 0.3 && d15 > 0.3, "Mangle: each pad is a different variation");
+        CHECK(r.run(6, { mpc::MidiEvent::noteOn(9, 24, 127) }) > 0.02f, "Mangle: pad 1 plays variation 1");
         r.run(200);
-        CHECK(r.run(6, { mpc::MidiEvent::noteOn(9, 51, 127) }) > 0.02f, "Mangle: pad 16 plays chop 16");
+        CHECK(r.run(6, { mpc::MidiEvent::noteOn(9, 39, 127) }) > 0.02f, "Mangle: pad 16 plays variation 16");
+        r.run(30); r.run(4, { mpc::MidiEvent::noteOff(9, 39) });
+        { float tail = 0; for (int b = 0; b < 700; ++b) tail = r.run(1); CHECK(tail < 0.001f, "Mangle: a pad is a one-shot that ends by itself"); }
         r.run(200);
-        CHECK(r.run(6, { mpc::MidiEvent::noteOn(0, 72, 110) }) > 0.02f, "Mangle: a key above the pads plays the chop melodically");
+        CHECK(r.run(6, { mpc::MidiEvent::noteOn(0, 72, 110) }) > 0.02f, "Mangle: a key outside the pads plays the last variation melodically");
+        r.run(4, { mpc::MidiEvent::noteOff(0, 72) });
         r.run(200);
         r.fm.set(kPad1 + 7, 1); r.parameterTap(kPad1 + 7);
         float tapPk = r.run(6);
-        CHECK(tapPk > 0.02f, "Mangle: tapping pad 8 on the screen plays chop 8");
+        CHECK(tapPk > 0.02f, "Mangle: tapping pad 8 on the screen plays variation 8");
         r.wait(400); r.run(2);
         CHECK(!r.fm.getBool(kPad1 + 7), "pad light turns back off");
         r.fm.set(kSaveChops, 1); r.run(2); r.wait(700);
@@ -135,10 +151,23 @@ int main()
             while (dirent* e = readdir(d))
                 if (e->d_name[0] != '.')
                     if (DIR* d2 = opendir((std::string("/tmp/mpcuser/Feed Me/Mangled/") + e->d_name).c_str()))
-                    { while (dirent* f = readdir(d2)) chops += std::strstr(f->d_name, " chop ") ? 1 : 0; closedir(d2); }
+                    { while (dirent* f = readdir(d2)) chops += std::strstr(f->d_name, " pad ") ? 1 : 0; closedir(d2); }
             closedir(d);
         }
-        CHECK(chops == 16 && r.text(kStatus) == "Saved 16 chops: Feed Me/Mangled", "SAVE CHOPS writes 16 WAVs");
+        CHECK(chops == 16 && r.text(kStatus) == "Saved 16 pads: Feed Me/Mangled", "SAVE CHOPS writes the 16 variations as WAVs");
+
+        // LEARN: hit pads 1..16 once (here an MPC that sends 60..75), then they map
+        r.fm.set(kLearn, 1); r.run(2); r.wait(200);
+        std::printf("INFO  learn prompt: %s\n", r.text(kLastNote).c_str());
+        CHECK(r.text(kLastNote) == "LEARN: hit pad 1 of 16", "LEARN asks for pad 1");
+        for (int i = 0; i < 16; ++i) r.run(1, { mpc::MidiEvent::noteOn(9, 60 + i, 100) });
+        r.wait(250); r.run(2);
+        CHECK(r.fm.getInt(kNoteMap) == 3 && r.text(kStatus) == "Pads learned!", "after 16 pads Note Map switches to Learned");
+        CHECK(r.run(6, { mpc::MidiEvent::noteOn(9, 60, 127) }) > 0.02f, "a learned pad plays its variation");
+        r.run(400); r.wait(200);
+        std::printf("INFO  last note: %s\n", r.text(kLastNote).c_str());
+        CHECK(r.text(kLastNote).rfind("Pad 1 ", 0) == 0, "readout names the learned pad");
+        r.fm.set(kNoteMap, 0);
         r.fm.set(kMode, 0); r.run(200);
 
         // One-Shot keygroup: load a WAV into Osc 2 and play it from the keys
@@ -147,7 +176,7 @@ int main()
         CHECK(r.text(kOneShot) == "keys C3" && r.text(kOsRoot) == "C3", "one-shot picker lists Feed Me/One Shots first; root shows C3");
         r.fm.set(kLoadO2, 1); r.run(2); r.wait(400); r.run(2);
         CHECK(r.fm.getInt(kO2Wave) == 5 && r.text(kStatus) == "Osc 2: keys C3", "Load Osc 2 loads it and switches Osc 2 to One-Shot");
-        r.fm.set(kO1Lvl, 0); r.fm.set(kO3Lvl, 0); r.fm.set(kLoopTrig, 2);
+        r.fm.set(kO1Lvl, 0); r.fm.set(kO2Lvl, 0.6f); r.fm.set(kO3Lvl, 0); r.fm.set(kLoopTrig, 2);
         CHECK(r.run(20, { mpc::MidiEvent::noteOn(0, 67, 100) }) > 0.05f, "one-shot plays from the keys (G3)");
         r.run(4, { mpc::MidiEvent::noteOff(0, 67) }); r.run(300);
         r.fm.set(kOsLoop, 1);
@@ -163,7 +192,7 @@ int main()
         CHECK(r.text(kStatus) == "I'm full. Hit EMPTY.", "sixth feed refused");
 
         // EMPTY while the loop and a pad are playing
-        r.fm.set(kMpc, 1); r.run(2, { mpc::MidiEvent::noteOn(9, 36, 127) });
+        r.fm.set(kMpc, 1); r.run(2, { mpc::MidiEvent::noteOn(9, 24, 127) });
         r.fm.set(kEmpty, 1); for (int i = 0; i < 10; ++i) { r.run(2); r.wait(40); }
         CHECK(r.text(kStatus) == "Feed me.", "EMPTY resets");
         r.run(300);   // let the last yum finish (it advances with audio, not wall time)

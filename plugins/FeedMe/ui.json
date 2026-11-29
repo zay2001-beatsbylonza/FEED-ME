@@ -290,7 +290,10 @@
           "param": "Note Map",
           "widget": "switch"
         },
-        "empty"
+        {
+          "param": "Learn Pads",
+          "widget": "switch"
+        }
       ]
     },
     {

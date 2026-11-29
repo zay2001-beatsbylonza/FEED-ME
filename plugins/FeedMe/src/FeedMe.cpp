@@ -86,15 +86,18 @@ enum P
     kOsRoot,       // the note the one-shot was recorded at (plays at original pitch)
     kOneShotPos,   // readout: "3 / 40"
     kLastNote,     // readout on the PADS page: the last pad / note received
+    kLearn,        // button: LEARN the MPC's pad notes (hit pads 1-16 once)
     kNumParams
 };
 
 struct Buf { std::vector<float> l, r; int n = 0; };
 struct FeedSet { const Buf* b[kMaxFeeds] {}; int count = 0; };
+struct VarSet { const Buf* v[kPads] {}; };   // Mangle: one variation per pad
 
 struct WarpParams
 {
     float amount, rev, stut, pitch, ring, ringHz, crush, drive; int chop;
+    float fixedRate;   // > 0: every piece plays at this speed (variations: octave up, down ...); 0 = random
     bool operator!=(const WarpParams& o) const
     {
         return std::memcmp(this, &o, sizeof *this) != 0;
@@ -136,7 +139,7 @@ Buf* renderWarp(const FeedSet& fs, const WarpParams& p, double bpm, int bars, do
         int span = base * (rnd.f() < 0.3f ? 2 : 1);
         span = std::min(span, units - s);
         const Buf& src = *fs.b[rnd.i(fs.count)];
-        const float rate = rates[rnd.i(rmax)];
+        const float rate = p.fixedRate > 0.f ? p.fixedRate : rates[rnd.i(rmax)];
         const bool rev = rnd.f() < e(p.rev);
         const int seg = (int)std::llround(span * unit * sr);
         int piece = seg;
@@ -175,6 +178,37 @@ Buf* renderWarp(const FeedSet& fs, const WarpParams& p, double bpm, int bars, do
     }
     if (pk > 0.f) { const float g = 0.9f / pk; for (int i = 0; i < len; ++i) { L[i] *= g; R[i] *= g; } }
     return out;
+}
+
+// Mangle: 16 flavours, one per pad. Each overrides some of the WARP knobs; the Amount knob and the
+// rest of the knobs still shape all of them. -1 = keep the knob's setting.
+struct Recipe { int chop; float rev, stut, pitch, ring, ringHz, crush, drive, rate; };
+const Recipe kRecipes[kPads] = {
+    //  chop  rev   stut  pitch ring  rHz   crush drive rate
+    {   1,    0.f,  0.f,  0.f,  0.f,  -1,   0.f,  0.3f, 1.f   },   // 1  clean chop
+    {   1,    1.f,  0.f,  0.f,  0.f,  -1,   0.f,  0.3f, 1.f   },   // 2  reversed
+    {   1,    0.f,  0.2f, 0.f,  0.f,  -1,   0.1f, 0.3f, 2.f   },   // 3  octave up
+    {   2,    0.f,  0.f,  0.f,  0.f,  -1,   0.1f, 0.4f, 0.5f  },   // 4  octave down
+    {   0,    0.f,  1.f,  0.f,  0.f,  -1,   0.f,  0.3f, 1.f   },   // 5  stutter
+    {   1,    0.f,  0.f,  0.f,  0.f,  -1,   1.f,  0.4f, 1.f   },   // 6  crushed
+    {   1,    0.f,  0.f,  0.f,  1.f,  0.6f, 0.f,  0.3f, 1.f   },   // 7  ring metal
+    {   1,    0.f,  0.f,  0.f,  0.f,  -1,   0.2f, 1.f,  1.f   },   // 8  driven
+    {   3,    0.3f, 0.f,  0.f,  0.f,  -1,   0.f,  0.3f, 1.f   },   // 9  big chunks
+    {   0,    0.f,  0.8f, 0.8f, 0.f,  -1,   0.2f, 0.3f, 0.f   },   // 10 glitch
+    {   1,    1.f,  0.f,  0.f,  0.f,  -1,   0.1f, 0.3f, 0.75f },   // 11 reversed, down
+    {   2,    0.f,  0.f,  0.f,  0.9f, 0.15f,0.f,  0.4f, 1.f   },   // 12 ring low
+    {   1,    0.f,  0.4f, 1.f,  0.f,  -1,   0.f,  0.3f, 0.f   },   // 13 pitch chaos
+    {   1,    1.f,  0.f,  0.f,  0.f,  -1,   0.8f, 0.4f, 1.f   },   // 14 reversed, crushed
+    {   1,    0.f,  0.f,  0.f,  0.f,  -1,   0.f,  0.3f, 1.5f  },   // 15 a fifth up
+    {   0,    0.6f, 0.7f, 1.f,  0.7f, -1,   0.7f, 0.8f, 0.f   },   // 16 everything
+};
+
+inline WarpParams applyRecipe(WarpParams p, const Recipe& r)
+{
+    p.chop = r.chop; p.rev = r.rev; p.stut = r.stut; p.pitch = r.pitch; p.ring = r.ring;
+    if (r.ringHz >= 0.f) p.ringHz = r.ringHz;
+    p.crush = r.crush; p.drive = r.drive; p.fixedRate = r.rate;
+    return p;
 }
 
 inline float polyBlep(float t, float dt)
@@ -282,7 +316,7 @@ public:
         addParam(boolParam("preview", "Preview", false));
         addParam(intParam("bpm", "Preview BPM", 50, 200, 90));
         addParam(boolParam("mpc", "MPC Mode", false));
-        addParam(choiceParam("notemap", "Note Map", { "Chromatic", "Classic" }, 0));
+        addParam(choiceParam("notemap", "Note Map", { "MPC Pads", "C1 Up", "Classic", "Learned" }, 0));
         ro(intParam("samplepos", "Sample Pos", 0, 1000, 0));
         addParam(choiceParam("mode", "Mode", { "Synth", "Mangle" }, 0));
         addParam(boolParam("mangle", "Mangle", false));
@@ -298,6 +332,7 @@ public:
         addParam(intParam("osroot", "Root", 24, 96, 60));
         ro(intParam("oneshotpos", "One-Shot Pos", 0, 1000, 0));
         ro(intParam("lastnote", "Last Note", 0, 1000, 0));
+        addParam(boolParam("learn", "Learn Pads", false));
 
         addProgram("Feed Me", defaults());
         auto v = defaults(); v[kWarp] = 1.0f; v[kRing] = 0.8f; v[kCrush] = 0.7f; v[kChop] = 0; addProgram("Mangled", v);
@@ -313,6 +348,7 @@ public:
             yum_ = w.channels[0];
             yumRate_ = w.sampleRate;
         }
+        for (auto& n : learned_) n.store(-1);   // nothing learned yet
         setText("Feed me.");
     }
 
@@ -328,6 +364,7 @@ public:
             delete fs;
         }
         delete warpPub_.exchange(nullptr);
+        if (const VarSet* vs = varsPub_.exchange(nullptr)) { for (auto* x : vs->v) delete x; delete vs; }
         for (auto& o : oneShot_) delete o.exchange(nullptr);
         for (auto& r : retired_) r.del();
     }
@@ -346,7 +383,7 @@ public:
     {
         for (auto& v : voices_) { v.env.reset(); v.flt.reset(); v.note = -1; }
         for (auto& p : pads_) p.on = false;
-        for (auto& k : keyChops_) k.on = false;
+        for (auto& v : voices_) { v.src = nullptr; v.autoOff = -1; }
         for (auto& h : held_) h = false;
         heldCount_ = 0; loopG_ = 0.0f;
         yumPos_ = -1.0;
@@ -363,6 +400,7 @@ public:
             case kEmpty:  if (v >= 0.5f) press(emptyReq_); break;
             case kMutate: if (v >= 0.5f) press(mutateReq_); break;
             case kMangle: if (v >= 0.5f) press(mangleReq_); break;
+            case kLearn: if (v >= 0.5f) { learnStep_.store(0); press(learnReq_); } break;
             case kSaveChops: if (v >= 0.5f) press(saveReq_); break;
             case kOneShot: step(osIdx_, lastOsVal_, v); osPosDirty_ = true; break;
             case kLoadO1: case kLoadO2: case kLoadO3: if (v >= 0.5f) loadReq_.fetch_or(1u << (index - kLoadO1)); break;
@@ -390,13 +428,14 @@ public:
                 return true;
             case kLastNote:
             {
+                if (const int ls = learnStep_.load(); ls >= 0) { out = "LEARN: hit pad " + std::to_string(ls + 1) + " of 16"; return true; }
                 const int n = lastNote_.load();
                 if (n < 0) { out = "Hit a pad"; return true; }
                 static const char* nm[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
                 const int pad = padForNote(n);
                 out = (pad >= 0 ? "Pad " + std::to_string(pad + 1) + "  \xC2\xB7  " : std::string("Not a pad  \xC2\xB7  ")) +
                       "note " + std::to_string(n) + " " + nm[n % 12] + std::to_string(n / 12 - 2) +
-                      (getInt(kNoteMap) == 1 ? "  (Classic map)" : "  (Chromatic map)");
+                      "  (" + std::string(getInt(kNoteMap) == 0 ? "MPC Pads" : getInt(kNoteMap) == 1 ? "C1 Up" : getInt(kNoteMap) == 2 ? "Classic" : "Learned") + " map)";
                 return true;
             }
             case kOneShotPos:
@@ -438,6 +477,8 @@ public:
         for (auto& p : fedPaths_) s += p + "\n";
         s += "seed=" + std::to_string(seed_.load()) + "\n";
         for (int k = 0; k < 3; ++k) if (!osPaths_[k].empty()) s += "os" + std::to_string(k + 1) + "=" + osPaths_[k] + "\n";
+        s += "pads=";
+        for (int i = 0; i < kPads; ++i) s += std::to_string(learned_[(size_t)i].load()) + (i + 1 < kPads ? "," : "\n");
         out.assign(s.begin(), s.end());
     }
     void loadExtraState(const uint8_t* data, size_t size) override
@@ -451,6 +492,11 @@ public:
             size_t b = s.find('\n', a); if (b == std::string::npos) b = s.size();
             std::string line = s.substr(a, b - a);
             if (line.compare(0, 5, "seed=") == 0) seed = (uint32_t)std::strtoul(line.c_str() + 5, nullptr, 10);
+            else if (line.compare(0, 5, "pads=") == 0)
+            {
+                const char* c = line.c_str() + 5;
+                for (int i = 0; i < kPads && *c; ++i) { char* e; learned_[(size_t)i].store((int)std::strtol(c, &e, 10)); c = (*e == ',') ? e + 1 : e; }
+            }
             else if (line.size() > 4 && line[0] == 'o' && line[1] == 's' && line[2] >= '1' && line[2] <= '3' && line[3] == '=')
                 osRestore[line[2] - '1'] = line.substr(4);
             else if (!line.empty()) paths.push_back(line);
@@ -476,7 +522,15 @@ public:
             for (int k = 0; fs && k < fs->count && !ok; ++k) ok = p.buf == fs->b[k];
             if (!ok) p.on = false;
         }
-        for (auto& k : keyChops_) if (k.on && k.buf != wb) k.on = false;
+        const VarSet* vs = varsPub_.load(std::memory_order_acquire);
+        for (auto& v : voices_)   // a voice playing a variation that is no longer published stops at once
+            if (v.src && v.env.isActive())
+            {
+                bool ok = false;
+                for (int k = 0; vs && k < kPads && !ok; ++k) ok = v.src == vs->v[k];
+                if (!ok) { v.env.reset(); v.src = nullptr; }
+            }
+        aVars_ = vs;
         aFeeds_ = fs; aWarp_ = wb;
         for (int k = 0; k < 3; ++k) aOs_[k] = oneShot_[k].load(std::memory_order_acquire);
         osLoop_ = getBool(kOsLoop); osRoot_ = getInt(kOsRoot);
@@ -498,7 +552,7 @@ public:
         beat_.store(gate() ? (int)std::floor(ppqAt(0)) : -1);
 
         if (auto taps = padTap_.exchange(0))   // pads tapped on the screen
-            for (int i = 0; i < kPads; ++i) if (taps & (1u << i)) { if (mangle) chopHit(i, 1.0f); else hitPad(i, 1.0f); }
+            for (int i = 0; i < kPads; ++i) if (taps & (1u << i)) { if (mangle) padVariation(i, 1.0f); else hitPad(i, 1.0f); }
 
         if (int y = yumReq_.exchange(0); y > 0 && !yum_.empty())
         {
@@ -548,25 +602,43 @@ private:
     {
         int note = -1; uint64_t age = 0; bool held = false;
         float ph[3] {}; double wpos[3] {};
+        const Buf* src = nullptr;   // Mangle: the variation this voice's Warp oscillators play (no loop)
+        int autoOff = -1;           // one-shot pad voices release by themselves after this many samples
+        float vel = 1.0f;
         mpc::dsp::ADSR env; mpc::dsp::SVF flt;
     };
     struct Pad { const Buf* buf = nullptr; int pos = 0, end = 0; float gain = 0; bool on = false; };
-    struct KeyChop { const Buf* buf = nullptr; int start = 0, len = 0; double pos = 0, rate = 1; float gain = 0; bool on = false; };
 
     std::vector<float> defaults() const
     {
         std::vector<float> v; for (int i = 0; i < numParams(); ++i) v.push_back(param(i).def); return v;
     }
 
+    // Which pad (0..15) a note belongs to, or -1. MPC Pads: the notes a plugin track's pads send on the MPC
+    // (pad 1 = note 24 ... pad 16 = 39; seen on the Live II, 2026-11-29). C1 Up: 36..51. Classic: the MPC drum
+    // layout (37, 36, 42, 82 ...). Learned: whatever LEARN recorded on this MPC.
     int padForNote(int note) const
     {
-        const bool classic = getInt(kNoteMap) == 1;
-        for (int i = 0; i < kPads; ++i) if ((classic ? kClassicMap[i] : 36 + i) == note) return i;
-        return -1;
+        switch (getInt(kNoteMap))
+        {
+            case 1: return (note >= 36 && note < 36 + kPads) ? note - 36 : -1;
+            case 2: for (int i = 0; i < kPads; ++i) if (kClassicMap[i] == note) return i; return -1;
+            case 3: for (int i = 0; i < kPads; ++i) if (learned_[(size_t)i].load() == note) return i; return -1;
+            default: return (note >= 24 && note < 24 + kPads) ? note - 24 : -1;
+        }
     }
 
     void handleMidi(const mpc::MidiEvent& ev, bool mangle)
     {
+        if (ev.isNoteOn() && learnStep_.load() >= 0)   // LEARN: record this pad's note, make no sound
+        {
+            const int st = learnStep_.load();
+            learned_[(size_t)st].store(ev.note() & 127);
+            padLit_.fetch_or(1u << st);
+            learnStep_.store(st + 1 < kPads ? st + 1 : -1);
+            if (st + 1 >= kPads) learnDone_.store(true);
+            return;
+        }
         if (ev.isNoteOn())   // the PADS page lights a hardware pad hit in every mode, and shows the note
         {
             lastNote_.store(ev.note() & 127);
@@ -577,13 +649,22 @@ private:
         else if (ev.isNoteOff() && held_[ev.note() & 127]) { held_[ev.note() & 127] = false; --heldCount_; }
         else if (ev.isAllNotesOff()) { for (auto& h : held_) h = false; heldCount_ = 0; }
 
-        if (mangle)   // Sample Mangle: pads = 16 chops, other keys play the last chop melodically
+        if (mangle)   // Sample Mangle: each pad is a variation (one-shot); other keys play the last one as a keygroup
         {
             if (ev.isNoteOn())
             {
                 const int pi = padForNote(ev.note());
-                if (pi >= 0) chopHit(pi, ev.velocity() / 127.0f);
-                else keyChop(ev.note(), ev.velocity() / 127.0f);
+                if (pi >= 0) padVariation(pi, ev.velocity() / 127.0f);
+                else keyVariation(ev.note(), ev.velocity() / 127.0f);
+            }
+            else if (ev.isNoteOff() && padForNote(ev.note()) < 0)
+            {
+                for (auto& v : voices_)
+                    if (v.note == ev.note() && v.held && v.autoOff < 0) { v.held = false; v.env.noteOff(); }
+            }
+            else if (ev.isAllNotesOff())
+            {
+                for (auto& v : voices_) { v.held = false; v.env.noteOff(); }
             }
             return;
         }
@@ -620,33 +701,33 @@ private:
         padLit_.fetch_or(1u << i);
     }
 
-    void chopHit(int i, float vel)
+    // Mangle: a pad plays its own variation as a one-shot at the original pitch (note 60), through the
+    // oscillators, filter and envelope. It releases by itself when the variation ends, like an MPC one-shot pad.
+    void padVariation(int i, float vel)
     {
         padLit_.fetch_or(1u << i);
-        if (!aWarp_) { needMangle_.store(true); return; }
-        const int slice = aWarp_->n / kPads;
-        Pad& p = pads_[(size_t)i];
-        p.buf = aWarp_; p.pos = i * slice; p.end = p.pos + slice; p.gain = vel; p.on = true;
-        lastChop_ = i;
+        if (!aVars_) { needMangle_.store(true); return; }
+        lastVar_ = i;
+        Voice* v = noteOn(60, vel);
+        v->src = aVars_->v[i]; v->autoOff = v->src->n; v->held = false;
     }
-
-    void keyChop(int note, float vel)
+    // Mangle: other keys play the last pad's variation up and down the keyboard (held like a keygroup).
+    void keyVariation(int note, float vel)
     {
-        if (!aWarp_) { needMangle_.store(true); return; }
-        KeyChop& k = keyChops_[(size_t)(nextKeyChop_++ % (int)keyChops_.size())];
-        const int slice = aWarp_->n / kPads;
-        k.buf = aWarp_; k.start = lastChop_ * slice; k.len = slice; k.pos = 0.0;
-        k.rate = std::pow(2.0, (note - 60) / 12.0); k.gain = vel; k.on = true;
+        if (!aVars_) { needMangle_.store(true); return; }
+        Voice* v = noteOn(note, vel);
+        v->src = aVars_->v[lastVar_];
     }
 
-    void noteOn(int note)
+    Voice* noteOn(int note, float vel = 1.0f)
     {
         Voice* v = nullptr;
         for (auto& x : voices_) if (!x.env.isActive()) { v = &x; break; }
         if (!v) for (auto& x : voices_) if (!v || x.age < v->age) v = &x;   // steal the oldest
-        v->note = note; v->held = true; v->age = ++voiceAge_;
+        v->note = note; v->held = true; v->age = ++voiceAge_; v->src = nullptr; v->autoOff = -1; v->vel = vel;
         for (int k = 0; k < 3; ++k) { v->ph[k] = 0.f; v->wpos[k] = 0.0; }
         v->flt.reset(); v->env.reset(); v->env.noteOn();
+        return v;
     }
 
     void render(mpc::ProcessContext& ctx, int start, int num, double ppqStart, double ppqPerSample, bool loopOn)
@@ -713,6 +794,18 @@ private:
                         s += o * lvl_[k] * 3.0f;   // one-shots are already full-range: undo the synth's headroom
                         continue;
                     }
+                    if (wave_[k] == 4 && v.src)   // Mangle variation: plays once, full level
+                    {
+                        const int i0 = (int)v.wpos[k];
+                        if (i0 + 1 < v.src->n)
+                        {
+                            const float fr = (float)(v.wpos[k] - i0);
+                            o = 0.5f * ((v.src->l[(size_t)i0] + v.src->r[(size_t)i0]) * (1 - fr) + (v.src->l[(size_t)i0 + 1] + v.src->r[(size_t)i0 + 1]) * fr);
+                            v.wpos[k] += winc[vi][k];
+                        }
+                        s += o * lvl_[k] * 3.0f;
+                        continue;
+                    }
                     if (wave_[k] == 4 && wlen > 0)
                     {
                         const int idx = (int)v.wpos[k] % wlen;
@@ -734,7 +827,8 @@ private:
                     }
                     s += o * lvl_[k];
                 }
-                syn += v.flt.process(s, mpc::dsp::SVF::Mode::Lowpass) * v.env.process();
+                if (v.autoOff > 0 && --v.autoOff == 0) v.env.noteOff();   // one-shot pad: release at the end
+                syn += v.flt.process(s, mpc::dsp::SVF::Mode::Lowpass) * v.env.process() * v.vel;
             }
             l += syn * 0.5f; r += syn * 0.5f;
 
@@ -746,18 +840,6 @@ private:
                 l += p.buf->l[(size_t)p.pos] * p.gain * fade;
                 r += p.buf->r[(size_t)p.pos] * p.gain * fade;
                 if (++p.pos >= p.end) p.on = false;
-            }
-            for (auto& k : keyChops_)   // chops played melodically from the keys
-            {
-                if (!k.on) continue;
-                const int j = (int)k.pos;
-                if (j + 1 >= k.len) { k.on = false; continue; }
-                const float fr = (float)(k.pos - j);
-                const float fade = std::min(1.0f, (float)(k.len - j) / 256.0f);
-                const size_t a = (size_t)(k.start + j);
-                l += (k.buf->l[a] * (1 - fr) + k.buf->l[a + 1] * fr) * k.gain * fade;
-                r += (k.buf->r[a] * (1 - fr) + k.buf->r[a + 1] * fr) * k.gain * fade;
-                k.pos += k.rate;
             }
 
             if (yumPos_ >= 0.0)   // robot elf: pitched up, ring-modded, metallic comb, high-passed
@@ -800,17 +882,21 @@ private:
 
     struct Retired
     {
-        const Buf* b = nullptr; const FeedSet* f = nullptr; uint64_t at = 0;
-        void del() { delete b; delete f; b = nullptr; f = nullptr; }
+        const Buf* b = nullptr; const FeedSet* f = nullptr; const VarSet* vs = nullptr; uint64_t at = 0;
+        void del()
+        {
+            if (vs) for (auto* x : vs->v) delete x;
+            delete b; delete f; delete vs; b = nullptr; f = nullptr; vs = nullptr;
+        }
     };
-    void retire(const Buf* b, const FeedSet* f) { if (b || f) retired_.push_back({ b, f, blocks_.load() }); }
+    void retire(const Buf* b, const FeedSet* f, const VarSet* vs = nullptr) { if (b || f || vs) retired_.push_back({ b, f, vs, blocks_.load() }); }
     void collect()
     {
         // safe once the audio thread has started a block after retirement, or is not inside one
         const bool idle = !inProcess_.load(std::memory_order_seq_cst);
         const uint64_t now = blocks_.load(std::memory_order_seq_cst);
         for (auto& r : retired_) if (idle || now > r.at + 1) r.del();
-        retired_.erase(std::remove_if(retired_.begin(), retired_.end(), [](const Retired& r) { return !r.b && !r.f; }), retired_.end());
+        retired_.erase(std::remove_if(retired_.begin(), retired_.end(), [](const Retired& r) { return !r.b && !r.f && !r.vs; }), retired_.end());
     }
 
     WarpParams readWarp() const
@@ -828,6 +914,25 @@ private:
         const FeedSet* fs = feedsPub_.load();
         Buf* fresh = fs ? renderWarp(*fs, lastWarp_, lastBpm_, kBarsOf[mpc::clamp(lastBars_, 0, 2)], sr_, seed_.load()) : nullptr;
         retire(warpPub_.exchange(fresh, std::memory_order_acq_rel), nullptr);
+    }
+
+    // Mangle: render the 16 variations (1 bar each, at the current tempo) and publish them together.
+    void renderVariations()
+    {
+        lastVarWarp_ = readWarp(); lastVarBpm_ = bpm_.load(); varDirty_ = false;
+        const FeedSet* fs = feedsPub_.load();
+        VarSet* vs = nullptr;
+        if (fs)
+        {
+            vs = new VarSet;
+            for (int i = 0; i < kPads; ++i)
+            {
+                Buf* b = renderWarp(*fs, applyRecipe(lastVarWarp_, kRecipes[i]), lastVarBpm_, 1, sr_, seed_.load() + 7919u * (uint32_t)i);
+                vs->v[i] = b;
+                if (!b) { for (auto* x : vs->v) delete x; delete vs; vs = nullptr; break; }
+            }
+        }
+        retire(nullptr, nullptr, varsPub_.exchange(vs, std::memory_order_acq_rel));
     }
 
     static std::vector<std::string> listWavs(const std::vector<std::string>& dirs)
@@ -935,6 +1040,7 @@ private:
         const FeedSet* old = feedsPub_.exchange(nullptr, std::memory_order_acq_rel);
         if (old) for (int k = 0; k < old->count; ++k) retire(old->b[k], nullptr);
         retire(warpPub_.exchange(nullptr, std::memory_order_acq_rel), old);
+        retire(nullptr, nullptr, varsPub_.exchange(nullptr, std::memory_order_acq_rel));
         { std::lock_guard<std::mutex> lk(textMu_); fedPaths_.clear(); }
     }
 
@@ -955,25 +1061,25 @@ private:
         return ok;
     }
 
-    // Write the 16 chops (and the whole mangled loop) to MPC User/Feed Me/Mangled/<name>/ for drum programs.
+    // Write the 16 pad variations to MPC User/Feed Me/Mangled/<name>/ (pad 01 ... pad 16) for drum programs.
     void saveChops()
     {
-        const Buf* wb = warpPub_.load();   // only this thread retires it, so it stays alive here
-        if (!wb) { say("Feed me, then press MANGLE."); return; }
+        const VarSet* vs = varsPub_.load();   // only this thread retires it, so it stays alive here
+        if (!vs) { say("Feed me, then press MANGLE."); return; }
         std::string name;
         { std::lock_guard<std::mutex> lk(textMu_); name = fedPaths_.empty() ? std::string("feedme") : stem(fedPaths_[0]); }
         for (auto& c : name) if (c == '/' || c == '\\' || c == ':') c = '_';
         name = fit(name, 24) + " mangle " + std::to_string(seed_.load() % 10000);
         const std::string base = drive_ + "/Feed Me/Mangled", dir = base + "/" + name;
         mkdir((drive_ + "/Feed Me").c_str(), 0775); mkdir(base.c_str(), 0775); mkdir(dir.c_str(), 0775);
-        const int slice = wb->n / kPads, sr = (int)std::lround(sr_);
-        bool ok = writeWav(dir + "/" + name + " loop.wav", wb->l.data(), wb->r.data(), wb->n, sr);
+        const int sr = (int)std::lround(sr_);
+        bool ok = true;
         for (int i = 0; i < kPads && ok; ++i)
         {
             char num[8]; std::snprintf(num, sizeof num, "%02d", i + 1);
-            ok = writeWav(dir + "/" + name + " chop " + num + ".wav", wb->l.data() + i * slice, wb->r.data() + i * slice, slice, sr);
+            ok = writeWav(dir + "/" + name + " pad " + num + ".wav", vs->v[i]->l.data(), vs->v[i]->r.data(), vs->v[i]->n, sr);
         }
-        say(ok ? "Saved 16 chops: Feed Me/Mangled" : "Couldn't save the chops.");
+        say(ok ? "Saved 16 pads: Feed Me/Mangled" : "Couldn't save the pads.");
     }
 
     std::string pickedPath()
@@ -1045,9 +1151,16 @@ private:
                 if (feedsPub_.load())
                 {
                     seed_ = (uint32_t)std::rand() * 2654435761u + 1u;
-                    rerender();
-                    setSelf(kMode, 1.0f);
-                    say("Mangled! 16 chops on the pads.");
+                    renderVariations();
+                    if (getInt(kMode) != 1)   // coming from Synth: set the oscillators up for mangling
+                    {
+                        // the variation leads (on the Warp oscillator, full level); the other two layer quietly
+                        int w = getInt(kO1Wave) == 4 ? 0 : getInt(kO2Wave) == 4 ? 1 : 2;
+                        if (w == 2) setSelf(kO3Wave, 4.0f);
+                        for (int k = 0; k < 3; ++k) setSelf(kO1Lvl + k * 4, k == w ? 1.0f : 0.15f);
+                        setSelf(kMode, 1.0f);
+                    }
+                    say("Mangled! 16 variations on the pads.");
                 }
                 release(kMangle);
             }
@@ -1056,11 +1169,24 @@ private:
             if (mutateReq_.exchange(false))
             {
                 if (!feedsPub_.load()) say("Feed me first.");
-                else { seed_ = (uint32_t)std::rand() * 2654435761u + 1u; rerender(); say("Mutated."); }
+                else
+                {
+                    seed_ = (uint32_t)std::rand() * 2654435761u + 1u; rerender();
+                    if (getInt(kMode) == 1) renderVariations();
+                    say("Mutated.");
+                }
                 release(kMutate);
             }
             if (feedsPub_.load() && (dirty_ || readWarp() != lastWarp_ || std::fabs(bpm_.load() - lastBpm_) > 0.01f || getInt(kBars) != lastBars_))
                 rerender();
+            // Mangle: the knobs reshape the 16 variations live (Mode switched to Mangle by hand makes them too)
+            if (getInt(kMode) == 1 && feedsPub_.load() &&
+                (!varsPub_.load() || varDirty_ || readWarp() != lastVarWarp_ || std::fabs(bpm_.load() - lastVarBpm_) > 0.01f))
+                renderVariations();
+            // LEARN: prompt on the PADS page, then switch to the learned map
+            if (learnReq_.exchange(false)) { say("LEARN: hit pads 1 to 16"); release(kLearn); }
+            if (const int ls = learnStep_.load(); ls != shownLearn_) { shownLearn_ = ls; bump(kLastNote); }
+            if (learnDone_.exchange(false)) { setSelf(kNoteMap, 3.0f); say("Pads learned!"); bump(kLastNote); }
 
             const auto now = std::chrono::steady_clock::now();
             if (now - lastScan > std::chrono::seconds(4)) { scanFiles(); lastScan = now; }
@@ -1102,8 +1228,8 @@ private:
     // audio-thread state
     std::array<Voice, kVoices> voices_;
     std::array<Pad, kPads> pads_;
-    std::array<KeyChop, 8> keyChops_;
-    int nextKeyChop_ = 0, lastChop_ = 0, heldCount_ = 0;
+    int lastVar_ = 0, heldCount_ = 0;
+    const VarSet* aVars_ = nullptr;
     bool held_[128] {};
     float loopG_ = 0.0f;
     double freePpq_ = 0.0;
@@ -1138,6 +1264,12 @@ private:
     std::atomic<int> beat_ { -1 }, activeVoices_ { 0 }, yumReq_ { 0 };
     std::atomic<bool> feedReq_ { false }, emptyReq_ { false }, mutateReq_ { false }, padFeedReq_ { false };
     std::atomic<bool> mangleReq_ { false }, saveReq_ { false }, needMangle_ { false };
+    std::atomic<const VarSet*> varsPub_ { nullptr };
+    WarpParams lastVarWarp_ {}; float lastVarBpm_ = 0.f; bool varDirty_ = true;
+    std::array<std::atomic<int>, kPads> learned_ {};
+    std::atomic<int> learnStep_ { -1 };
+    std::atomic<bool> learnReq_ { false }, learnDone_ { false };
+    int shownLearn_ = -1;
     std::atomic<uint32_t> padTap_ { 0 }, padLit_ { 0 };
     std::atomic<bool> posDirty_ { false }, dirty_ { true };
     std::atomic<uint32_t> seed_ { 12345u };

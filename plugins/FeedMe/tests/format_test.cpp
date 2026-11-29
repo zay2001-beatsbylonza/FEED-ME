@@ -78,11 +78,11 @@ int main()
 
     // hardware pad hits light the PADS page in Synth mode too, and the last note shows
     fm.set(kNoteMap, 0); fm.set(kMpc, 0);
-    run(2, { mpc::MidiEvent::noteOn(9, 38, 100) });   // chromatic map: note 38 = pad 3
+    run(2, { mpc::MidiEvent::noteOn(9, 26, 100) });   // MPC Pads map: note 26 = pad 3
     wait(250);
     std::printf("INFO  last note readout: %s\n", text(kLastNote).c_str());
     CHECK(text(kLastNote).rfind("Pad 3", 0) == 0, "last-note readout names the pad");
-    run(2, { mpc::MidiEvent::noteOff(9, 38) });
+    run(2, { mpc::MidiEvent::noteOff(9, 26) });
 
     std::printf("%s (%d failures)\n", fails ? "FAILED" : "ALL PASSED", fails);
     return fails ? 1 : 0;
