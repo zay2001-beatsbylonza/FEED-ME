@@ -119,6 +119,7 @@ def sounds_page():
     d.text((SLOT_X[0] + 10, ROW_Y[2] + 66), "Load a sound (WAV, MP3, AIFF, FLAC) into an oscillator, play it across the keys.", font=font(False, 19), fill=DIM)
     d.text((SLOT_X[0] + 10, ROW_Y[2] + 96), "Root = the note it was recorded at.  Loop = keep sounding while held.", font=font(False, 19), fill=DIM)
     d.text((SLOT_X[0] + 10, ROW_Y[2] + 126), "Put sounds in  MPC User \u203a Feed Me \u203a One Shots", font=font(False, 19), fill=(120, 170, 140, 255))
+    d.text((SLOT_X[0] + 10, ROW_Y[3] + 70), "FEED ME and BeatsbyLonza LLC are not responsible for clearing any samples the user may have used.", font=font(False, 16), fill=(120, 170, 140, 255))
     return img
 
 

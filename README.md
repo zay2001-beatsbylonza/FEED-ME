@@ -70,6 +70,9 @@ From `plugins/FeedMe`, after changing parameter names or `ui.json`, rebuild `ski
 ## Updating from 1.0
 Replace the old `BeatsbyLonza - VST - FEED ME` folder in VST2 Plugins with the new one and restart the MPC. Old projects open fine (new settings get their defaults).
 
+## Samples and clearance
+**FEED ME and BeatsbyLonza LLC are not responsible for clearing any samples the user may have used.** Getting permission for, and clearing, any sample you feed into FEED ME, load as a one-shot, or save as chops is your own responsibility, even when FEED ME has mangled it beyond recognition.
+
 ## Licence
 MIT (see LICENSE). Built on Akai's MPC Plugin SDK (MIT). Audio decoding by dr_libs (dr_wav, dr_mp3, dr_flac; public domain / MIT-0), in `src/third_party/`.
 
