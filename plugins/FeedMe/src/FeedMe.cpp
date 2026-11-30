@@ -293,10 +293,37 @@ std::string lower(std::string s) { for (auto& c : s) c = (char)std::tolower((uns
 std::string baseName(const std::string& p) { auto k = p.find_last_of('/'); return k == std::string::npos ? p : p.substr(k + 1); }
 std::string stem(const std::string& p) { std::string b = baseName(p); auto k = b.find_last_of('.'); return k == std::string::npos ? b : b.substr(0, k); }
 
+// Where the "Feed Me" folder lives. The desktop edition (FEEDME_DESKTOP, the AU/VST3 build) uses ~/Music.
+#ifdef FEEDME_DESKTOP
+  #define FM_PUT_AUDIO "Drop audio on me, or put it in Music/Feed Me"
+  #define FM_PUT_AUDIO_SHORT "(drop audio here, or Music/Feed Me)"
+  #define FM_LEARNED "Pads learned! Saved for next time."
+  #define FM_PUT_OS "Browse a one-shot, or put audio in Feed Me/One Shots"
+  #define FM_PUT_OS_SHORT "(browse, or Music/Feed Me/One Shots)"
+#else
+  #define FM_PUT_AUDIO "Put audio in MPC User/Feed Me"
+  #define FM_PUT_AUDIO_SHORT "(put audio in MPC User/Feed Me)"
+  #define FM_LEARNED "Pads learned! Saved on this MPC."
+  #define FM_PUT_OS "Put audio in Feed Me/One Shots"
+  #define FM_PUT_OS_SHORT "(put audio in Feed Me/One Shots)"
+#endif
+
+#ifdef FEEDME_DESKTOP
+std::string feedmeYumPath();   // the desktop wrapper unpacks yum.wav and says where
+#define FM_YUM_PATH feedmeYumPath()
+#else
+#define FM_YUM_PATH mpc::contentPath("yum.wav")
+#endif
+
 const char* userDrive()   // the MPC's internal drive ("MPC User"), as GPP Link finds it
 {
     const char* env = std::getenv("FEEDME_USER_DRIVE");
     if (env && *env) return env;
+#ifdef FEEDME_DESKTOP
+    static std::string music;
+    if (music.empty()) { const char* h = std::getenv("HOME"); music = std::string(h && *h ? h : "/tmp") + "/Music"; mkdir(music.c_str(), 0775); }
+    return music.c_str();
+#endif
     static const char* candidates[] = { "/nvme", "/storage", "/sdcard" };
     struct stat root, st;
     if (stat("/", &root) != 0) return nullptr;
@@ -404,7 +431,7 @@ public:
 
         // the yum voice (allocation is fine here: constructor)
         ::dsp::WavData w;
-        if (::dsp::loadWav(mpc::contentPath("yum.wav"), w) && w.numFrames() > 0)
+        if (::dsp::loadWav(FM_YUM_PATH, w) && w.numFrames() > 0)
         {
             yum_ = w.channels[0];
             yumRate_ = w.sampleRate;
@@ -482,11 +509,11 @@ public:
         {
             case kStatus: out = status_; return true;
             case kSample:
-                if (files_.empty()) out = "(put audio in MPC User/Feed Me)";
+                if (files_.empty()) out = FM_PUT_AUDIO_SHORT;
                 else out = fit(stem(files_[(size_t)pickIndex(sampleIdx_.load(), files_.size())]), 30);
                 return true;
             case kOneShot:
-                if (osFiles_.empty()) out = "(put audio in Feed Me/One Shots)";
+                if (osFiles_.empty()) out = FM_PUT_OS_SHORT;
                 else out = fit(stem(osFiles_[(size_t)pickIndex(osIdx_.load(), osFiles_.size())]), 30);
                 return true;
             case kLastNote:
@@ -1352,10 +1379,19 @@ private:
                 seedOnFeed_ = true;
                 say(feedsPub_.load() ? "Yum. Feed me more." : "Feed me.");
             }
+#ifdef FEEDME_DESKTOP
+            std::vector<std::pair<std::string, int>> drops;
+            { std::lock_guard<std::mutex> lk(reqMu_); drops.swap(dropReqs_); }
+            for (auto& d : drops)
+            {
+                if (d.second < 0) { if (!feedPath(d.first, true)) say("Can't eat that file."); }
+                else loadOneShot(d.second, d.first, true);
+            }
+#endif
             if (feedReq_.exchange(false) || padFeedReq_.exchange(false))
             {
                 const std::string p = pickedPath();
-                if (p.empty()) say("Put audio in MPC User/Feed Me");
+                if (p.empty()) say(FM_PUT_AUDIO);
                 else feedPath(p, true);
                 release(kFeed);
             }
@@ -1365,7 +1401,7 @@ private:
                 if (!feedsPub_.load())
                 {
                     const std::string p = pickedPath();
-                    if (p.empty()) say("Put audio in MPC User/Feed Me");
+                    if (p.empty()) say(FM_PUT_AUDIO);
                     else feedPath(p, true);
                 }
                 if (feedsPub_.load())
@@ -1405,9 +1441,10 @@ private:
                 std::string last;
                 { std::lock_guard<std::mutex> lk(textMu_); if (!fedPaths_.empty()) last = fedPaths_.back(); }
                 if (last.empty()) { setSelf(kLoopPlay, 0.0f); say("Feed me first, then LOOP PLAY."); }
-                else if (getInt(kLoopSrc) == 0 && last != origPath_)
+                else if (getInt(kLoopSrc) == 0 && (last != origPath_ || !lpSaidOrig_))
                 {
-                    if (const OrigSet* os = loadOriginal(last))
+                    lpSaidOrig_ = true;   // say it every time LOOP PLAY goes on, even if CHOP already loaded the file
+                    if (const OrigSet* os = last == origPath_ ? origPub_.load() : loadOriginal(last))
                     {
                         const int sec = (int)std::lround(os->buf->n / sr_);
                         char t[16]; std::snprintf(t, sizeof t, "%d:%02d", sec / 60, sec % 60);
@@ -1416,9 +1453,9 @@ private:
                     else say("Can't loop that file.");
                 }
                 else if (getInt(kLoopSrc) == 1 && !lpSaidWarped_) { lpSaidWarped_ = true; say("Looping the warped loop."); }
-                if (getInt(kLoopSrc) == 0) lpSaidWarped_ = false;
+                if (getInt(kLoopSrc) == 0) lpSaidWarped_ = false; else lpSaidOrig_ = false;
             }
-            else lpSaidWarped_ = false;
+            else lpSaidWarped_ = lpSaidOrig_ = false;
             if (mutateReq_.exchange(false))
             {
                 if (!feedsPub_.load()) say("Feed me first.");
@@ -1443,7 +1480,7 @@ private:
             {
                 learnedOk_.store(true);
                 if (getInt(kNoteMap) != 0) setSelf(kNoteMap, 0.0f);   // Auto uses what was just learned
-                say(savePadNotes() ? "Pads learned! Saved on this MPC." : "Pads learned (couldn't save them).");
+                say(savePadNotes() ? FM_LEARNED : "Pads learned (couldn't save them).");
                 bump(kLastNote);
             }
 
@@ -1461,7 +1498,7 @@ private:
                 for (int k = 0; k < 3; ++k)
                     if (lr & (1u << k))
                     {
-                        if (p.empty()) say("Put audio in Feed Me/One Shots");
+                        if (p.empty()) say(FM_PUT_OS);
                         else loadOneShot(k, p, true);
                         release(kLoadO1 + k);
                     }
@@ -1510,6 +1547,19 @@ private:
     std::atomic<const Buf*> warpPub_ { nullptr };
     std::atomic<const Buf*> oneShot_[3] { { nullptr }, { nullptr }, { nullptr } };
     std::atomic<uint32_t> loadReq_ { 0 };
+#ifdef FEEDME_DESKTOP
+    std::vector<std::pair<std::string, int>> dropReqs_;   // under reqMu_
+public:
+    // Desktop edition: a file dropped on the plugin or chosen in a file browser.
+    // osc < 0 feeds it to the circle; osc 0..2 loads it as that oscillator's one-shot.
+    void desktopOpen(const std::string& path, int osc)
+    {
+        { std::lock_guard<std::mutex> lk(reqMu_); dropReqs_.push_back({ path, osc }); }
+        wake_.notify_one();
+    }
+    int desktopFeeds() { std::lock_guard<std::mutex> lk(textMu_); return (int)std::min<size_t>(fedPaths_.size(), (size_t)kMaxFeeds); }
+private:
+#endif
     std::atomic<bool> osPosDirty_ { false };
     std::atomic<int> sampleIdx_ { 0 }, osIdx_ { 0 }, lastNote_ { -1 };
     std::atomic<float> lastSampleVal_ { (float)kPickCentre }, lastOsVal_ { (float)kPickCentre };
@@ -1531,7 +1581,7 @@ private:
     std::atomic<const VarSet*> varsPub_ { nullptr };
     std::atomic<const OrigSet*> origPub_ { nullptr };   // LOOP PLAY Original and CHOP: the whole last-fed file + cuts
     std::atomic<bool> needChop_ { false };
-    std::string origPath_; bool lpSaidWarped_ = false, chopSaid_ = false, chopAsked_ = false;
+    std::string origPath_; bool lpSaidWarped_ = false, lpSaidOrig_ = false, chopSaid_ = false, chopAsked_ = false;
     WarpParams lastVarWarp_ {}; float lastVarBpm_ = 0.f; bool varDirty_ = true;
     std::array<std::atomic<int>, kPads> learned_ {};
     std::atomic<int> learnStep_ { -1 };
@@ -1564,4 +1614,6 @@ private:
 
 thread_local bool FeedMe::selfSet_ = false;
 
+#ifndef FEEDME_DESKTOP
 MPC_PLUGIN_ENTRY(FeedMe)
+#endif
